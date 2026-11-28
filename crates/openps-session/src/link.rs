@@ -49,7 +49,7 @@ fn is_transient(e: &io::Error) -> bool {
     }
     // (ENETUNREACH, EHOSTUNREACH, ENOBUFS) per platform
     #[cfg(target_os = "macos")]
-    const TRANSIENT: [i32; 3] = [51, 65, 55];
+    const TRANSIENT: [i32; 5] = [51, 65, 55, 50, 64];
     #[cfg(windows)]
     const TRANSIENT: [i32; 3] = [10051, 10065, 10055];
     #[cfg(not(any(target_os = "macos", windows)))]

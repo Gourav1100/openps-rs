@@ -294,7 +294,7 @@ fn session_flow_gets_the_session_id_and_sends_frames_with_continued_counters() {
         (s.version.as_str(), s.info.server_type, s.info.prohibited, s.info.full_hd),
         ("1.0", Some(1), false, true)
     );
-    let id = s.wait_for_session_id(Duration::from_secs(2), || "fallback".into()).unwrap().to_string();
+    let id = s.wait_for_session_id(Duration::from_secs(2)).unwrap().to_string();
     assert_eq!(id, "abc-session");
     // frames that arrived alongside the session id are kept, in order
     assert_eq!(
@@ -321,7 +321,7 @@ fn another_user_connected_is_retried_then_succeeds() {
     };
     let mut s = open_session(&t, &p, &mut Seq(3), &fast()).unwrap();
     assert_eq!(inits.load(Ordering::SeqCst), 3); // two refusals, then the nonce
-    assert_eq!(s.wait_for_session_id(Duration::from_secs(2), || "x".into()).unwrap(), "s");
+    assert_eq!(s.wait_for_session_id(Duration::from_secs(2)).unwrap(), "s");
     s.stream.shutdown(std::net::Shutdown::Both).ok();
     drop(s);
     srv.join().unwrap();
@@ -350,7 +350,7 @@ fn retries_are_bounded() {
 }
 
 #[test]
-fn a_missing_session_id_falls_back_after_the_timeout() {
+fn a_missing_session_id_fails_after_the_timeout() {
     let Some(t) = tables() else { return };
     let (port, srv, _) = session_console(t.clone(), 0, vec![(ty::KEEPALIVE, vec![])]);
     let reg = registered();
@@ -363,8 +363,8 @@ fn a_missing_session_id_falls_back_after_the_timeout() {
         streaming: StreamingType::Avc,
     };
     let mut s = open_session(&t, &p, &mut Seq(3), &fast()).unwrap();
-    let id = s.wait_for_session_id(Duration::from_millis(150), || "1700000000-random".into()).unwrap().to_string();
-    assert_eq!(id, "1700000000-random");
+    let err = s.wait_for_session_id(Duration::from_millis(150)).unwrap_err();
+    assert!(matches!(err, ClientError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
     s.stream.shutdown(std::net::Shutdown::Both).ok();
     drop(s);
     srv.join().unwrap();

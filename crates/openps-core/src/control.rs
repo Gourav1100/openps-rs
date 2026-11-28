@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
@@ -110,6 +110,58 @@ impl ControlLink for RealControl {
     }
 }
 
+/// Keep control alive while startup waits for the ID or a user-entered console PIN.
+pub(crate) fn await_session_id(
+    link: &mut dyn ControlLink,
+    commands: &Receiver<ControlCommand>,
+    cancel: &AtomicBool,
+    events: &dyn EventSink,
+) -> io::Result<Option<String>> {
+    let id = link.session_id();
+    if !id.is_empty() {
+        return Ok(Some(id));
+    }
+    let hard_deadline = Instant::now() + Duration::from_secs(120);
+    let mut deadline = Instant::now() + Duration::from_secs(10);
+    let mut waiting_for_pin = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                if waiting_for_pin { "console PIN entry timed out" } else { "console did not send a session ID" },
+            ));
+        }
+        if let Ok(ControlCommand::Pin(pin)) = commands.try_recv() {
+            if waiting_for_pin {
+                link.send(ControlCommand::Pin(pin))?;
+                waiting_for_pin = false;
+                deadline = (now + Duration::from_secs(10)).min(hard_deadline);
+            }
+        }
+        let mut id = None;
+        for m in link.poll(Duration::from_millis(50).min(deadline.saturating_duration_since(now)))? {
+            match &m {
+                Inbound::SessionId(value) if !value.is_empty() => id = Some(value.clone()),
+                Inbound::PinRequired | Inbound::PasscodeRequest(_) | Inbound::PinResult(1) => {
+                    waiting_for_pin = true;
+                    deadline = hard_deadline;
+                }
+                Inbound::PinResult(2) => return Err(io::Error::other("the console could not log in")),
+                _ => {}
+            }
+            let (kind, detail) = describe(&m);
+            events.emit(AppEvent::Control { kind, detail });
+        }
+        if id.is_some() {
+            return Ok(id);
+        }
+    }
+}
+
 /// Short label and detail for the UI.
 pub fn describe(m: &Inbound) -> (String, String) {
     match m {
@@ -185,7 +237,7 @@ mod tests {
             "1.0".into()
         }
         fn session_id(&self) -> String {
-            "s".into()
+            String::new()
         }
         fn cipher(&self) -> RpCipher {
             RpCipher::new([0; 16], [0; 16], [0; 16])
@@ -198,7 +250,7 @@ mod tests {
         }
         fn poll(&mut self, timeout: Duration) -> io::Result<Vec<Inbound>> {
             std::thread::sleep(timeout.min(Duration::from_millis(5)));
-            Ok(self.inbox.lock().unwrap().drain(..).collect())
+            Ok(self.inbox.lock().unwrap().pop_front().into_iter().collect())
         }
         fn send(&mut self, cmd: ControlCommand) -> io::Result<()> {
             let mut s = self.sent.lock().unwrap();
@@ -208,6 +260,33 @@ mod tests {
             s.push(cmd);
             Ok(())
         }
+    }
+
+    #[test]
+    fn startup_waits_for_a_pin_and_preserves_leading_zeroes() {
+        let inbox = Arc::new(Mutex::new(VecDeque::from([Inbound::PinRequired])));
+        let sent = Arc::new(Mutex::new(vec![]));
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(VecSink::default());
+        let (i2, s2, st2, sk2) = (inbox.clone(), sent.clone(), stop.clone(), sink.clone());
+        let worker = std::thread::spawn(move || {
+            let mut link = Fake { inbox: i2, sent: s2, fail_after: None };
+            await_session_id(&mut link, &rx, &st2, &*sk2)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.events().is_empty() {
+            assert!(Instant::now() < deadline, "PIN prompt did not reach the UI");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        tx.send(ControlCommand::Pin("0123".into())).unwrap();
+        while sent.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "PIN did not reach control");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(sent.lock().unwrap().as_slice(), &[ControlCommand::Pin("0123".into())]);
+        inbox.lock().unwrap().push_back(Inbound::SessionId("console-id".into()));
+        assert_eq!(worker.join().unwrap().unwrap().as_deref(), Some("console-id"));
     }
 
     #[test]

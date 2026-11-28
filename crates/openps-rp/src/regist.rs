@@ -58,15 +58,13 @@ fn header_block(headers: &BTreeMap<String, String>) -> Vec<u8> {
     out
 }
 
-/// Parse `Key: Value` lines the way the original does: lines that split into exactly two parts on ':' (so a
-/// value containing ':' is skipped).
+/// Parse registration headers, preserving colons in their values.
 pub fn parse_header_block(data: &[u8]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in String::from_utf8_lossy(data).split('\n') {
         let line = line.trim_end_matches('\r');
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() == 2 {
-            out.insert(parts[0].trim().to_string(), parts[1].trim().to_string());
+        if let Some((key, value)) = line.split_once(':') {
+            out.insert(key.trim().to_string(), value.trim().to_string());
         }
     }
     out
@@ -160,6 +158,7 @@ pub enum RegisterError {
     EmptyBody,
     /// The decrypted response lacks a mandatory field.
     MissingField(&'static str),
+    InvalidField(&'static str),
 }
 
 /// Human text for an `RP-Application-Reason` code.
@@ -214,12 +213,20 @@ pub fn parse_response(cipher: &RpCipher, resp: &Response) -> Result<Registered, 
     let h = parse_header_block(&body);
     let (device, prefix) = if h.contains_key("PS5-Mac") { (DeviceType::Ps5, "PS5") } else { (DeviceType::Ps4, "PS4") };
     let get = |k: String, name: &'static str| h.get(&k).cloned().ok_or(RegisterError::MissingField(name));
+    let mac = get(format!("{prefix}-Mac"), "Mac")?;
+    let regist_key = get(format!("{prefix}-RegistKey"), "RegistKey")?;
+    let rp_key = get("RP-Key".into(), "RP-Key")?;
+    for (value, bytes, name) in [(&mac, 6, "Mac"), (&rp_key, 16, "RP-Key")] {
+        if value.len() != bytes * 2 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RegisterError::InvalidField(name));
+        }
+    }
     Ok(Registered {
         device,
-        mac: get(format!("{prefix}-Mac"), "Mac")?,
+        mac,
         nickname: h.get(&format!("{prefix}-Nickname")).cloned().unwrap_or_default(),
-        regist_key: get(format!("{prefix}-RegistKey"), "RegistKey")?,
-        rp_key: get("RP-Key".into(), "RP-Key")?,
+        regist_key,
+        rp_key,
         ap_name: h.get("AP-Name").cloned().unwrap_or_default(),
     })
 }
@@ -350,12 +357,16 @@ mod tests {
                 ap_name: "ps5-001".into()
             }
         );
-        let r = console_reply(&req.cipher, "PS4-Mac: 112233445566\r\nPS4-RegistKey: aa\r\nRP-Key: bb\r\n");
+        let r = console_reply(
+            &req.cipher,
+            "PS4-Mac: 112233445566\r\nPS4-RegistKey: aa\r\nRP-Key: 00112233445566778899aabbccddeeff\r\n",
+        );
         let reg = parse_response(&req.cipher, &r).unwrap();
         assert_eq!((reg.device, reg.nickname.as_str()), (DeviceType::Ps4, ""));
-        // a nickname containing ':' is skipped by the original's two-part rule, so it ends up empty
-        let r = console_reply(&req.cipher, "PS5-Mac: 1\r\nPS5-Nickname: a:b\r\nPS5-RegistKey: 2\r\nRP-Key: 3\r\n");
-        assert_eq!(parse_response(&req.cipher, &r).unwrap().nickname, "");
+        let r = console_reply(&req.cipher, "PS5-Mac: 112233445566\r\nPS5-Nickname: a:b\r\nPS5-RegistKey: 2\r\nRP-Key: 00112233445566778899aabbccddeeff\r\n");
+        assert_eq!(parse_response(&req.cipher, &r).unwrap().nickname, "a:b");
+        let invalid = console_reply(&req.cipher, "PS5-Mac: 112233445566\r\nPS5-RegistKey: 2\r\nRP-Key: 3\r\n");
+        assert_eq!(parse_response(&req.cipher, &invalid), Err(RegisterError::InvalidField("RP-Key")));
     }
 
     #[test]
@@ -390,7 +401,7 @@ mod tests {
         let h = parse_header_block(b"A: 1\r\nB:2\nC: x:y\r\nnoise\r\n D : spaced \r\n");
         assert_eq!(h.get("A").map(String::as_str), Some("1"));
         assert_eq!(h.get("B").map(String::as_str), Some("2"));
-        assert!(!h.contains_key("C")); // two colons: skipped
+        assert_eq!(h["C"], "x:y");
         assert_eq!(h.get("D").map(String::as_str), Some("spaced"));
     }
 

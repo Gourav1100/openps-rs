@@ -188,7 +188,7 @@ struct Inner {
 }
 
 /// `host -> kbit/s to request`, or `None` for the resolution default.
-type AutoProbe = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync>;
+type AutoProbe = Arc<dyn Fn(&str, &AtomicBool) -> Option<i32> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Core {
@@ -238,7 +238,7 @@ impl Core {
 
     /// Replace how Auto bitrate decides what to ask for (tests; embedders with better knowledge of the network).
     pub fn set_auto_bitrate_probe(&self, f: impl Fn(&str) -> Option<i32> + Send + Sync + 'static) {
-        *self.inner.auto_probe.lock_ok() = Arc::new(f);
+        *self.inner.auto_probe.lock_ok() = Arc::new(move |host, _| f(host));
     }
 
     /// How long a connected session may show no picture before it fails (tests shorten it).
@@ -304,6 +304,7 @@ impl Core {
                 status: status_text(c.status).into(),
                 addr: c.addr.to_string(),
                 registered_id: known.then_some(id),
+                system_version: c.system_version,
             });
         }
         drop(store);
@@ -644,12 +645,18 @@ impl Core {
         stop_control: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
     ) {
-        let auto = if opts.bitrate == -1 && !self.inner.auto_failed.lock_ok().contains(&host) {
-            let probe = self.inner.auto_probe.lock_ok().clone();
-            probe(&host)
-        } else {
-            None
-        };
+        let mut probe = None;
+        if opts.bitrate == -1 && !self.inner.auto_failed.lock_ok().contains(&host) {
+            let measure = self.inner.auto_probe.lock_ok().clone();
+            let host = host.clone();
+            let cancel = cancel.clone();
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(measure(&host, &cancel));
+            });
+            probe = Some(rx);
+        }
+        let mut auto = None;
         let (mut terminal, up) = self.drive_once(
             rec.clone(),
             secrets.clone(),
@@ -658,7 +665,8 @@ impl Core {
             ctl_rx,
             &stop_control,
             &cancel,
-            auto,
+            &mut auto,
+            probe,
         );
         let decoder_failed = matches!(&terminal, SessionState::Failed { reason } if reason == picture::DECODER_REASON);
         if decoder_failed && (opts.hevc || opts.hdr) {
@@ -694,7 +702,7 @@ impl Core {
         opts: StreamOptions,
         stop_control: &Arc<AtomicBool>,
         cancel: &Arc<AtomicBool>,
-        auto_kbps: Option<i32>,
+        mut auto_kbps: Option<i32>,
     ) -> SessionState {
         let end = Instant::now() + Duration::from_secs_f64(self.inner.settle_s.clamp(0.0, 60.0));
         while Instant::now() < end && !cancel.load(Ordering::Relaxed) {
@@ -710,7 +718,7 @@ impl Core {
         }
         stop_control.store(false, Ordering::Relaxed);
         self.set_state(SessionState::Connecting);
-        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, auto_kbps).0
+        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, &mut auto_kbps, None).0
     }
 
     /// One attempt: sets up, runs and tears down a session, reporting every step. Returns how it ended and, if it ever connected, how
@@ -725,7 +733,8 @@ impl Core {
         ctl_rx: std::sync::mpsc::Receiver<ControlCommand>,
         stop_control: &Arc<AtomicBool>,
         cancel: &Arc<AtomicBool>,
-        auto_kbps: Option<i32>,
+        auto_kbps: &mut Option<i32>,
+        probe: Option<std::sync::mpsc::Receiver<Option<i32>>>,
     ) -> (SessionState, Option<Duration>) {
         let end = |_: &Core, s: SessionState| (s, None);
         let device: DeviceType = rec.device.into();
@@ -742,14 +751,34 @@ impl Core {
             (Device::Ps5, true, false) => StreamingType::HevcSdr,
             _ => StreamingType::Avc,
         };
-        let control = match self.inner.backend.open_control(&host, device, &rec.version, &reg, streaming) {
+        let opened = self.inner.backend.open_control(&host, device, &rec.version, &reg, streaming);
+        if cancel.load(Ordering::Relaxed) {
+            return end(self, SessionState::Closed { reason: None });
+        }
+        let mut control = match opened {
             Ok(c) => c,
-            Err(e) => return end(self, SessionState::Failed { reason: CoreError::from(e).to_string() }),
+            Err(e) => {
+                if let Some(rx) = probe {
+                    *auto_kbps = rx.recv_timeout(Duration::from_millis(100)).ok().flatten();
+                }
+                return end(self, SessionState::Failed { reason: CoreError::from(e).to_string() });
+            }
         };
         if control.info().prohibited {
             return end(self, SessionState::Failed { reason: "the console currently does not allow streaming".into() });
         }
-        let (session_id, cipher, version_used) = (control.session_id(), control.cipher(), control.version());
+        let session_id = match control::await_session_id(&mut *control, &ctl_rx, cancel, &*self.inner.events) {
+            Ok(Some(id)) => id,
+            Ok(None) => return end(self, SessionState::Closed { reason: None }),
+            Err(e) => return end(self, SessionState::Failed { reason: e.to_string() }),
+        };
+        if let Some(rx) = probe {
+            *auto_kbps = rx.recv_timeout(Duration::from_millis(150)).ok().flatten();
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return end(self, SessionState::Closed { reason: None });
+        }
+        let (cipher, version_used) = (control.cipher(), control.version());
         if version_used != rec.version {
             let _ = self.inner.store.lock_ok().upsert(ConsoleRecord { version: version_used, ..rec.clone() });
             // remember what worked
@@ -760,6 +789,7 @@ impl Core {
         };
 
         let ps5 = rec.device == Device::Ps5;
+        let auto_kbps = *auto_kbps;
         let (o, sid) = (opts.clone().migrated(), session_id); // always 60 fps
         let mut params = ConnectParams::new(
             move |info: &NetworkInfo| HandshakeConfig {
@@ -900,7 +930,12 @@ impl Core {
                 Event::Audio(a) => self.inner.media.audio(a),
                 Event::Haptic(h) => self.inner.media.haptic(h),
                 Event::PadOutput(p) => self.inner.media.pad_output(p),
-                Event::Message(_) | Event::Disconnected(_) => {}
+                Event::Message(message) => {
+                    if let Some(loss) = message.connection_quality.and_then(|quality| quality.loss_percent) {
+                        counters.observe_loss(loss);
+                    }
+                }
+                Event::Disconnected(_) => {}
             },
             Notice::Failed(reason) => return Some(SessionState::Failed { reason }),
             Notice::Closed(reason) => return Some(SessionState::Closed { reason }),
@@ -1008,6 +1043,11 @@ const EARLY_END: Duration = Duration::from_secs(20);
 /// Whether a session that asked for a raised Auto bitrate should be tried again with the default, and why: it failed before connecting,
 /// or the console ended it (or it failed) shortly after connecting. A session the user ended (`Closed` without a reason) never qualifies.
 fn needs_default_bitrate(terminal: &SessionState, up: Option<Duration>) -> Option<&'static str> {
+    if let SessionState::Closed { reason: Some(reason) } = terminal {
+        if reason.trim().eq_ignore_ascii_case("server shutting down") {
+            return None;
+        }
+    }
     match (terminal, up) {
         (SessionState::Failed { .. }, None) => Some("the session failed before connecting"),
         (SessionState::Failed { .. } | SessionState::Closed { reason: Some(_) }, Some(d)) if d < EARLY_END => {
@@ -1025,16 +1065,47 @@ struct Counters {
     frames: u64,
     bytes: u64,
     since: Instant,
+    loss: Option<(f64, Instant)>,
+    consecutive_bad: u8,
+    poor_network: bool,
 }
 
 impl Counters {
     fn new() -> Self {
-        Self { connected: None, video_seen: false, frames: 0, bytes: 0, since: Instant::now() }
+        Self {
+            connected: None,
+            video_seen: false,
+            frames: 0,
+            bytes: 0,
+            since: Instant::now(),
+            loss: None,
+            consecutive_bad: 0,
+            poor_network: false,
+        }
     }
 
     /// Start a new one-second sample; what describes the session as a whole stays.
     fn next_sample(&mut self) {
-        *self = Self { connected: self.connected, video_seen: self.video_seen, ..Self::new() };
+        self.frames = 0;
+        self.bytes = 0;
+        self.since = Instant::now();
+    }
+
+    fn observe_loss(&mut self, loss: f64) {
+        if !(0.0..=100.0).contains(&loss) {
+            return;
+        }
+        if self.loss.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(3)) || loss <= 2.0 {
+            self.consecutive_bad = 0;
+            self.poor_network = false;
+        }
+        if loss >= 5.0 {
+            self.consecutive_bad = self.consecutive_bad.saturating_add(1);
+            self.poor_network |= self.consecutive_bad >= 3;
+        } else {
+            self.consecutive_bad = 0;
+        }
+        self.loss = Some((loss, Instant::now()));
     }
 
     fn maybe_emit(&mut self, events: &dyn EventSink, handle: &openps_session::Handle) {
@@ -1043,12 +1114,16 @@ impl Counters {
             return;
         }
         let s = handle.stats();
+        let packet_loss_percent =
+            self.loss.filter(|(_, at)| at.elapsed() <= Duration::from_secs(3)).map(|(loss, _)| loss);
         events.emit(AppEvent::Stats(StreamStats {
             fps: self.frames as f64 / dt,
             kbps: self.bytes as f64 * 8.0 / 1000.0 / dt,
             video_frames_dropped: s.video_frames_dropped,
             datagrams_in: s.datagrams_in,
             datagrams_out: s.datagrams_out,
+            packet_loss_percent,
+            poor_network: packet_loss_percent.is_some() && self.poor_network,
         }));
         self.next_sample();
     }
@@ -1088,6 +1163,7 @@ mod retry_tests {
         assert!(needs_default_bitrate(&closed(Some("video send timeout")), secs(20)).is_none());
         assert!(needs_default_bitrate(&failed(), secs(600)).is_none());
         assert!(needs_default_bitrate(&closed(None), secs(2)).is_none(), "the user pressed Disconnect");
+        assert!(needs_default_bitrate(&closed(Some("Server shutting down")), secs(2)).is_none());
         assert!(needs_default_bitrate(&closed(None), None).is_none(), "cancelled while connecting");
         assert!(needs_default_bitrate(&SessionState::Idle, secs(1)).is_none());
     }

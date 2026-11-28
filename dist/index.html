@@ -1395,6 +1395,11 @@
                 aria-label="Bitrate"
                 data-setting="bitrate"
               ></div>
+              <form id="custom-bitrate" hidden>
+                <label for="custom-bitrate-value">Custom bitrate (Mbit/s)</label>
+                <input id="custom-bitrate-value" type="number" min="2" max="100" step="0.001" required />
+                <button type="submit">Apply</button>
+              </form>
               <p class="hint" id="bitrate-hint"></p>
             </fieldset>
             <fieldset class="field">
@@ -2197,6 +2202,7 @@
             <span class="live-dot" aria-hidden="true"></span
             ><strong id="hud-name"></strong>
           </div>
+          <span id="blocked-content" role="status" hidden>The console cannot stream this content.</span>
           <div class="hud-stats" id="hud-stats" aria-live="off"></div>
           <div
             class="hud-stats"
@@ -2840,5 +2846,15 @@
       role="status"
       aria-live="polite"
     ></div>
+    <dialog id="console-pin-dialog" aria-labelledby="console-pin-title">
+      <form id="console-pin-form">
+        <h2 id="console-pin-title">Console passcode</h2>
+        <label for="console-pin">Enter your console login passcode</label>
+        <input id="console-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required />
+        <p id="console-pin-error" role="status"></p>
+        <button type="button" id="console-pin-cancel">Cancel connection</button>
+        <button type="submit">Continue</button>
+      </form>
+    </dialog>
   </body>
 </html>

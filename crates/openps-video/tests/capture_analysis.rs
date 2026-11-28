@@ -75,6 +75,16 @@ fn report() {
     adaptive.dedup();
     println!("adaptive-stream indexes seen, in order: {adaptive:?}");
     for w in aus.windows(2) {
+        if w[0].adaptive != w[1].adaptive {
+            println!(
+                "PROFILE: {} -> {} at {:.3} s, in-band sets={}, keyframe={}",
+                w[0].adaptive,
+                w[1].adaptive,
+                w[1].at_us as f64 / 1e6,
+                w[1].has_sets,
+                w[1].key
+            );
+        }
         if w[1].id != w[0].id.wrapping_add(1) {
             println!("GAP: frame {} -> {} at {:.3} s", w[0].id, w[1].id, w[1].at_us as f64 / 1e6);
         }

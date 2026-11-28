@@ -22,6 +22,8 @@ mod library;
 #[cfg(target_os = "macos")]
 mod pads;
 mod paths;
+#[cfg(target_os = "macos")]
+mod power;
 #[cfg(feature = "demo")]
 mod qa;
 #[cfg(feature = "psn-live")]
@@ -38,7 +40,12 @@ struct TauriSink(AppHandle);
 impl EventSink for TauriSink {
     fn emit(&self, event: AppEvent) {
         #[cfg(target_os = "macos")]
-        input::on_event(&self.0, &event);
+        {
+            input::on_event(&self.0, &event);
+            if let (Some(power), AppEvent::Session(state)) = (self.0.try_state::<power::DisplayAssertion>(), &event) {
+                power.update(matches!(state, openps_core::types::SessionState::Connected { .. }));
+            }
+        }
         let _ = self.0.emit(EVENT, event);
     }
 }
@@ -539,6 +546,14 @@ fn connect(app: AppHandle, core: State<'_, Core>, id: String, options: Option<St
 }
 
 #[tauri::command]
+fn submit_console_pin(core: State<'_, Core>, pin: String) -> CmdResult<()> {
+    if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Enter the four-digit console passcode.".into());
+    }
+    core.control(openps_core::control::ControlCommand::Pin(pin)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn disconnect(core: State<'_, Core>) -> CmdResult<()> {
     core.disconnect().map_err(|e| e.to_string())
 }
@@ -808,6 +823,7 @@ pub fn run() {
             forget,
             connect,
             disconnect,
+            submit_console_pin,
             session_state,
             active_console,
             request_keyframe,
@@ -879,7 +895,9 @@ pub fn run() {
                     file_name: Some("openps".into()),
                 }))
                 .target(tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout))
-                .level(log::LevelFilter::Info);
+                .level(log::LevelFilter::Info)
+                .max_file_size(2_000_000)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3));
             if openps_input::trace::enabled() {
                 // the default (40 KB, keep one) would rotate the start of a reproduction away within seconds
                 log = log.max_file_size(100_000_000).rotation_strategy(tauri_plugin_log::RotationStrategy::KeepAll);
@@ -901,6 +919,11 @@ pub fn run() {
                 app.manage(pads::PadState::new(look.clone()));
             }
             let core = build_core(app.handle(), dir, look).map_err(|e| format!("cannot start: {e}"))?;
+            #[cfg(target_os = "macos")]
+            {
+                app.manage(power::DisplayAssertion::default());
+                power::observe_sleep(core.clone());
+            }
             app.manage(core);
             // The input hub ignores input until it is told the window is focused: the window may already be key now, and then no
             // `Focused` event will ever arrive for it.
@@ -969,6 +992,10 @@ pub fn run() {
                             }
                             if rx.recv_timeout(std::time::Duration::from_secs(8)).is_err() {
                                 log::warn!("shutdown is taking too long; quitting anyway");
+                            }
+                            #[cfg(target_os = "macos")]
+                            if let Some(power) = app.try_state::<power::DisplayAssertion>() {
+                                power.update(false);
                             }
                             app.exit(0);
                         });

@@ -394,6 +394,7 @@ fn scan_marks_paired_consoles_and_refreshes_their_address() {
             host_id: "aabbccddee01".into(),
             host_name: "Den".into(),
             status: Status::Standby,
+            system_version: None,
             addr: "10.0.0.77".parse().unwrap(),
         },
         Console {
@@ -401,6 +402,7 @@ fn scan_marks_paired_consoles_and_refreshes_their_address() {
             host_id: "112233445566".into(),
             host_name: "Other".into(),
             status: Status::Ready,
+            system_version: None,
             addr: "10.0.0.8".parse().unwrap(),
         },
     ];
@@ -798,6 +800,7 @@ fn text_from_the_network_is_cleaned_and_bounded_before_it_is_stored_or_shown() {
         host_id: "aabbccddee09".into(),
         host_name: format!("<img src=x onerror=alert(1)>\u{0}{}", "y".repeat(400)),
         status: Status::Ready,
+        system_version: None,
         addr: "10.0.0.77".parse().unwrap(),
     }];
     let found = r.core.scan(&[]).unwrap();

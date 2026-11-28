@@ -56,6 +56,7 @@ pub struct Pipeline {
     decoder: Option<Decoder>,
     codec: Option<Codec>,
     last_request: Option<Instant>,
+    request_interval: Duration,
     last_id: Option<u16>,
     output: OutputFormat,
     failures: FailureStreak,
@@ -74,6 +75,11 @@ impl Pipeline {
             decoder: None,
             codec: None,
             last_request: None,
+            request_interval: if std::env::var_os("OPENPS_EXPERIMENTAL_FAST_IDR").is_some() {
+                Duration::from_millis(200)
+            } else {
+                KEYFRAME_REQUEST_INTERVAL
+            },
             last_id: None,
             output: OutputFormat::Native,
             failures: FailureStreak::default(),
@@ -93,6 +99,16 @@ impl Pipeline {
     /// Configure from the console's stream info. The first resolution entry carrying a header is used (the console
     /// lists the adaptive-quality variants with identical codec). Returns the codec found.
     pub fn configure(&mut self, info: &StreamInfoPayload) -> Result<Codec, Error> {
+        if std::env::var_os("OPENPS_TRANSPORT_AUDIT").is_some() {
+            for (slot, profile) in info.resolution.iter().enumerate() {
+                log::info!(
+                    "Takion audit profile: slot={slot}, size={:?}x{:?}, header_bytes={}",
+                    profile.width,
+                    profile.height,
+                    profile.video_header.as_ref().map_or(0, Vec::len)
+                );
+            }
+        }
         let header = info
             .resolution
             .iter()
@@ -163,7 +179,7 @@ impl Pipeline {
 
     fn keyframe_due(&mut self) -> bool {
         let now = Instant::now();
-        if self.last_request.is_some_and(|t| now.duration_since(t) < KEYFRAME_REQUEST_INTERVAL) {
+        if self.last_request.is_some_and(|t| now.duration_since(t) < self.request_interval) {
             return false;
         }
         self.last_request = Some(now);

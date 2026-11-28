@@ -67,6 +67,13 @@ pub struct TakionMessage {
 }
 
 impl TakionMessage {
+    pub fn client_disconnect() -> Self {
+        let mut message = Self::of_type(msg_type::DISCONNECT);
+        message.disconnect =
+            Some(DisconnectPayload { reason: Some("Client Disconnecting".into()), extended_info: None });
+        message
+    }
+
     pub fn of_type(t: i32) -> Self {
         Self { r#type: Some(t), ..Default::default() }
     }

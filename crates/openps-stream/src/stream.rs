@@ -19,9 +19,7 @@ use openps_packets::{
 use openps_pad::PadFeedback;
 use openps_takion::chunk::{chunk_type, class, Chunk, GMAC_OFFSET, KEY_POS_OFFSET};
 use openps_takion::handshake::{KeyPosCounter, Session, HEARTBEAT_PAYLOAD};
-use openps_takion::proto::{
-    msg_type, ControllerConnectionPayload, CorruptFramePayload, DisconnectPayload, TakionMessage,
-};
+use openps_takion::proto::{msg_type, ControllerConnectionPayload, CorruptFramePayload, TakionMessage};
 use std::collections::VecDeque;
 
 pub const IDR_MIN_INTERVAL_S: f64 = 0.150;
@@ -134,6 +132,10 @@ pub struct Stream {
     pad_conn: [Option<Retry>; MAX_PADS],
     congestion: Congestion,
     next_congestion_at: f64,
+    audit: Option<StreamAudit>,
+    extended_ctr_spans: bool,
+    skip_empty_congestion: bool,
+    cap_congestion_loss: bool,
     /// Last tick time, and when each pad's state packet was last sent (a lost one must not leave a stick stuck).
     clock: f64,
     state_sent_at: [f64; MAX_PADS],
@@ -142,6 +144,43 @@ pub struct Stream {
     /// Sequences of the history packets that were traced when built (only used with `OPENPS_INPUT_TRACE`), so the session can
     /// log what the socket did with exactly those and not with the idle repeats.
     traced_history: VecDeque<u16>,
+}
+
+#[derive(Default)]
+struct StreamAudit {
+    inbound: [KeyPosTracker; 3],
+    checked: [u64; 3],
+    matched: [u64; 3],
+    previous_feedback: Option<(u32, usize)>,
+    feedback_overlap: u64,
+    audio_candidates: [[u64; 2]; 2],
+}
+
+impl StreamAudit {
+    fn check(&mut self, remote: &Context, packet: &[u8], ty: PacketType, t20: bool) {
+        let index = match ty {
+            PacketType::Control => 0,
+            PacketType::Video => 1,
+            PacketType::Audio => 2,
+            _ => return,
+        };
+        let Some((tag_at, pos_at)) = gmac_key_pos_offsets(ty, t20) else { return };
+        let (Some(tag), Some(pos)) = (packet.get(tag_at..tag_at + 4), packet.get(pos_at..pos_at + 4)) else {
+            return;
+        };
+        let tag: [u8; 4] = tag.try_into().expect("four tag bytes");
+        let wire_pos = u32::from_be_bytes(pos.try_into().expect("four position bytes"));
+        let mut trial = self.inbound[index].clone();
+        let position = trial.offset(wire_pos) - 16;
+        let mut normalized = packet.to_vec();
+        normalized[tag_at..tag_at + 4].fill(0);
+        normalized[pos_at..pos_at + 4].fill(0);
+        self.checked[index] += 1;
+        if remote.matches_gmac_candidate(position, &normalized, tag) {
+            self.inbound[index] = trial;
+            self.matched[index] += 1;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +251,10 @@ impl Stream {
             pad_conn: [None, None, None, None],
             congestion: Congestion::default(),
             next_congestion_at: 0.0,
+            audit: std::env::var_os("OPENPS_TRANSPORT_AUDIT").map(|_| StreamAudit::default()),
+            extended_ctr_spans: std::env::var_os("OPENPS_EXPERIMENTAL_CTR_SPANS").is_some(),
+            skip_empty_congestion: std::env::var_os("OPENPS_EXPERIMENTAL_SKIP_EMPTY_CONGESTION").is_some(),
+            cap_congestion_loss: std::env::var_os("OPENPS_EXPERIMENTAL_CAP_CONGESTION").is_some(),
             clock: 0.0,
             state_sent_at: [0.0; MAX_PADS],
             started_at: None,
@@ -244,9 +287,10 @@ impl Stream {
 
     /// Control packet with GMAC computed first (gmac/keyPos zero in the AAD) and keyPos written afterwards.
     fn protect_control(&mut self, c: &Chunk) -> Vec<u8> {
-        let kp = self.key_pos.allocate();
+        let position = self.outbound_position(0);
+        let kp = position as u32;
         let mut p = c.encode();
-        let tag = self.local.gmac(kp, &p);
+        let tag = self.local.gmac_at(position, &p);
         p[GMAC_OFFSET..GMAC_OFFSET + 4].copy_from_slice(&tag);
         p[KEY_POS_OFFSET..KEY_POS_OFFSET + 4].copy_from_slice(&kp.to_be_bytes());
         p
@@ -268,6 +312,14 @@ impl Stream {
         self.out.push_back(p);
     }
 
+    fn outbound_position(&mut self, encrypted_bytes: usize) -> u64 {
+        if self.extended_ctr_spans {
+            self.key_pos.allocate_extended(encrypted_bytes)
+        } else {
+            u64::from(self.key_pos.allocate())
+        }
+    }
+
     // ---- inbound ---------------------------------------------------------------------------------------
     pub fn handle_datagram(&mut self, now: f64, data: &[u8]) -> Vec<Event> {
         if self.started_at.is_none() {
@@ -277,7 +329,11 @@ impl Stream {
         if data.is_empty() {
             return vec![];
         }
-        match packet_type(data[0]) {
+        let ty = packet_type(data[0]);
+        if let Some(audit) = self.audit.as_mut() {
+            audit.check(&self.remote, data, ty, self.t20);
+        }
+        match ty {
             PacketType::Control => self.on_control(now, data),
             PacketType::Video => self.on_video(now, data),
             PacketType::Audio => self.on_audio(data),
@@ -364,7 +420,14 @@ impl Stream {
 
     fn on_audio(&mut self, data: &[u8]) -> Vec<Event> {
         let Ok(p) = AudioPacket::parse(data, self.t20) else { return vec![] };
-        let is_haptic = self.cfg.ps5 && self.cfg.haptics && p.unit_size as usize > HAPTIC_UNIT_SIZE_THRESHOLD;
+        let is_haptic = self.cfg.ps5 && p.unit_size as usize > HAPTIC_UNIT_SIZE_THRESHOLD;
+        if is_haptic && !self.cfg.haptics {
+            return vec![];
+        }
+        if let (Some(audit), Some(&flag)) = (self.audit.as_mut().filter(|_| self.version == 12), data.get(19)) {
+            audit.audio_candidates[usize::from(p.unit_size as usize > HAPTIC_UNIT_SIZE_THRESHOLD)]
+                [usize::from(flag != 0)] += 1;
+        }
         if !is_haptic && self.cfg.disable_audio {
             self.audio.note_unit_ids(p.frame_id, p.source_units);
             return vec![];
@@ -405,6 +468,9 @@ impl Stream {
             return;
         }
         self.last_idr_at = now;
+        if self.audit.is_some() {
+            log::info!("Takion audit IDR requested at {now:.3} s");
+        }
         let payload = TakionMessage::of_type(msg_type::IDR_REQUEST).to_chunk_payload();
         let seq = self.send_data(class::GENERAL, payload.clone());
         self.idr = Some(Retry {
@@ -444,8 +510,7 @@ impl Stream {
 
     /// 3x DISCONNECT with the app's reason string.
     pub fn disconnect(&mut self) {
-        let mut m = TakionMessage::of_type(msg_type::DISCONNECT);
-        m.disconnect = Some(DisconnectPayload { reason: Some("Client Disconnecting".into()), extended_info: None });
+        let m = TakionMessage::client_disconnect();
         for _ in 0..3 {
             self.send_message(class::GENERAL, &m);
         }
@@ -491,11 +556,18 @@ impl Stream {
         let ptype = if kind == 6 { PacketType::Feedback } else { PacketType::FeedbackHistory };
         let (gmac_off, kp_off) = gmac_key_pos_offsets(ptype, self.t20).expect("feedback offsets");
         let hdr = if self.t20 { 20 } else { 12 };
-        let kp = self.key_pos.allocate();
+        let position = self.outbound_position(payload.len());
+        let kp = position as u32;
+        if let Some(audit) = self.audit.as_mut() {
+            if let Some((previous, bytes)) = audit.previous_feedback {
+                audit.feedback_overlap += u64::from((kp.wrapping_sub(previous) as usize) < bytes);
+            }
+            audit.previous_feedback = Some((kp, payload.len()));
+        }
         let mut p = build_feedback(kind, seq, self.t20, &payload);
-        self.local.ctr_xor(kp as u64 + 16, &mut p[hdr..]); // payload encrypted at keyPos + 16
+        self.local.ctr_xor(position + 16, &mut p[hdr..]); // payload encrypted at keyPos + 16
         p[kp_off..kp_off + 4].copy_from_slice(&kp.to_be_bytes()); // keyPos is part of the GMAC input here
-        let tag = self.local.gmac(kp, &p);
+        let tag = self.local.gmac_at(position, &p);
         p[gmac_off..gmac_off + 4].copy_from_slice(&tag);
         let len = p.len();
         self.out.push_back(p);
@@ -590,9 +662,34 @@ impl Stream {
             self.next_congestion_at = now + CONGESTION_INTERVAL_S;
             let (vr, vm) = self.video.poll_telemetry(now).unwrap_or((0, 0));
             let (ar, am) = self.audio.take_sample();
+            if let Some(audit) = self.audit.as_mut() {
+                log::info!(
+                    "Takion audit {}: checked={:?}, GMAC candidates matched={:?}, feedback overlaps={}, v12 size/flag counts={:?}, sample video={vr}/{vm} audio={ar}/{am}",
+                    self.version, audit.checked, audit.matched, audit.feedback_overlap, audit.audio_candidates,
+                );
+                audit.checked = [0; 3];
+                audit.matched = [0; 3];
+                audit.feedback_overlap = 0;
+                audit.audio_candidates = [[0; 2]; 2];
+            }
             if self.cfg.congestion {
                 let received = vr + ar;
-                let lost = self.congestion.lost(received, vm + am);
+                if self.skip_empty_congestion && received == 0 && vm + am == 0 {
+                    if self.audit.is_some() {
+                        log::info!("Takion audit congestion: empty interval skipped");
+                    }
+                    return;
+                }
+                let mut lost = self.congestion.lost(received, vm + am);
+                if self.cap_congestion_loss {
+                    lost = lost.min((received / 20).min(u32::from(u16::MAX)) as u16);
+                }
+                if self.audit.is_some() {
+                    log::info!(
+                        "Takion audit congestion: received={received}, missing={}, reported_loss={lost}",
+                        vm + am
+                    );
+                }
                 self.send_congestion(received as u16, lost);
             }
         }
@@ -601,8 +698,9 @@ impl Stream {
     fn send_congestion(&mut self, received: u16, lost: u16) {
         let (gmac_off, kp_off) = gmac_key_pos_offsets(PacketType::Congestion, self.t20).unwrap();
         let mut p = build_congestion(received, lost).to_vec();
-        let kp = self.key_pos.allocate();
-        let tag = self.local.gmac(kp, &p); // keyPos is zero in the GMAC input; payload is not encrypted
+        let position = self.outbound_position(0);
+        let kp = position as u32;
+        let tag = self.local.gmac_at(position, &p); // keyPos is zero in the GMAC input; payload is not encrypted
         p[gmac_off..gmac_off + 4].copy_from_slice(&tag);
         p[kp_off..kp_off + 4].copy_from_slice(&kp.to_be_bytes());
         self.out.push_back(p);

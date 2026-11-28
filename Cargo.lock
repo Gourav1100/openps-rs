@@ -2773,8 +2773,10 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 name = "openps-app"
 version = "0.5.0"
 dependencies = [
+ "block2",
  "log",
  "objc2",
+ "objc2-foundation",
  "openps-audio",
  "openps-core",
  "openps-demo",
@@ -2843,6 +2845,7 @@ dependencies = [
  "hex",
  "hmac",
  "sha2",
+ "subtle",
 ]
 
 [[package]]
@@ -2867,7 +2870,9 @@ dependencies = [
 name = "openps-discovery"
 version = "0.5.0"
 dependencies = [
+ "libc",
  "socket2 0.5.10",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3047,6 +3052,7 @@ dependencies = [
  "base64 0.22.1",
  "hmac",
  "k256",
+ "log",
  "openps-crypto",
  "openps-testkit",
  "p521",

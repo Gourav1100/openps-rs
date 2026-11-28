@@ -449,10 +449,10 @@ fn stream_option_validation_never_panics_and_is_exact_at_the_boundaries() {
     for fps in [i32::MIN, -1, 0, 29, 30, 31, 59, 60, 61, i32::MAX] {
         assert_eq!(StreamOptions { fps, ..ok.clone() }.validate().is_ok(), matches!(fps, 30 | 60), "{fps}");
     }
-    for b in [i32::MIN, -2, -1, 0, 1, 1999, 2000, 15000, 15001, i32::MAX] {
+    for b in [i32::MIN, -2, -1, 0, 1, 1999, 2000, 15000, 15001, 100000, 100001, i32::MAX] {
         assert_eq!(
             StreamOptions { bitrate: b, ..ok.clone() }.validate().is_ok(),
-            matches!(b, -1 | 2000 | 6000 | 10000 | 15000),
+            b == -1 || (2_000..=100_000).contains(&b),
             "{b}"
         );
     }
@@ -642,6 +642,7 @@ fn scan_updates_known_addresses_cleans_names_and_reports_once() {
             host_id: "aa:bb:cc:dd:ee:01".into(),
             host_name: "Den\u{202e}\u{0}\n".repeat(40),
             status: Status::Standby,
+            system_version: None,
             addr: "10.1.2.3".parse().unwrap(),
         },
         Console {
@@ -649,6 +650,7 @@ fn scan_updates_known_addresses_cleans_names_and_reports_once() {
             host_id: "112233445566".into(),
             host_name: "Other".into(),
             status: Status::Other(9),
+            system_version: None,
             addr: "10.1.2.4".parse().unwrap(),
         },
     ];

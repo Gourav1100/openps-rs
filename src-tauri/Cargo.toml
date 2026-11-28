@@ -44,6 +44,8 @@ psn-live = ["openps-psn/live", "dep:openps-remote", "openps-remote/live"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"
 openps-video = { path = "../crates/openps-video" }
 openps-audio = { path = "../crates/openps-audio" }
 openps-macinput = { path = "../crates/openps-macinput" }

@@ -92,6 +92,13 @@ impl KeyPosCounter {
         self.next += 16;
         v as u32
     }
+
+    /// Reserve a distinct keystream span for compatibility trials with encrypted sends.
+    pub fn allocate_extended(&mut self, encrypted_bytes: usize) -> u64 {
+        let start = self.next;
+        self.next += 16 + encrypted_bytes as u64;
+        start
+    }
 }
 
 enum Last {
@@ -110,6 +117,8 @@ pub struct Handshake {
     remote: Option<Context>,
     key_pos: KeyPosCounter,
     stream_info: Option<StreamInfoPayload>,
+    early_stream_info: Option<Vec<u8>>,
+    stream_info_seq: Option<u32>,
     out: VecDeque<Vec<u8>>,
     last: Last,
     pending_seq: u32,
@@ -131,6 +140,8 @@ impl Handshake {
             remote: None,
             key_pos: KeyPosCounter::default(),
             stream_info: None,
+            early_stream_info: None,
+            stream_info_seq: None,
             out: VecDeque::new(),
             last: Last::Plain(vec![]),
             pending_seq: 0,
@@ -229,6 +240,14 @@ impl Handshake {
         p
     }
 
+    /// A peer can receive a terminal control message after the key exchange.
+    pub fn disconnect_packet(&mut self) -> Option<Vec<u8>> {
+        self.local.as_ref()?;
+        let seq = self.tsn();
+        let payload = TakionMessage::client_disconnect().to_chunk_payload();
+        Some(self.protect(&Chunk::data(self.remote_tag, seq, class::GENERAL, payload)))
+    }
+
     fn fail(&mut self, why: String) {
         self.state = State::Failed(why);
         self.deadline = None;
@@ -239,6 +258,22 @@ impl Handshake {
         let size = c.wire_size();
         let msg =
             || if c.flags == 1 && c.chunk_type == chunk_type::DATA { TakionMessage::parse(&c.payload) } else { None };
+        if matches!(self.state, State::AwaitBang | State::AwaitStreamInfoAck | State::AwaitOackAck)
+            && (50..=400).contains(&size)
+            && msg().is_some_and(|m| {
+                m.r#type == Some(msg_type::STREAM_INFO)
+                    && m.stream_info
+                        .is_some_and(|si| !si.resolution.is_empty() && si.audio_header.is_some_and(|h| h.len() == 14))
+            })
+        {
+            if self.state == State::AwaitBang {
+                self.early_stream_info.get_or_insert_with(|| data.to_vec());
+            } else if self.stream_info_seq == Some(c.sequence) {
+                let ack = self.protect(&Chunk::ack(self.remote_tag, c.sequence));
+                self.out.push_back(ack);
+            }
+            return;
+        }
         match self.state.clone() {
             State::AwaitInitAck => {
                 if c.chunk_type != chunk_type::INIT_ACK || !(40..=60).contains(&size) || c.payload.len() < 28 {
@@ -290,7 +325,14 @@ impl Handshake {
                 {
                     return self.fail("console rejected the Big payload (version/key not accepted)".into());
                 }
-                // The original never verifies `ecdh_sig`; neither do we.
+                if std::env::var_os("OPENPS_TRANSPORT_AUDIT").is_some() {
+                    let matches = crate::ecdh::peer_signature_matches(
+                        &self.cfg.handshake_key,
+                        &pub_key,
+                        bang.ecdh_sig.as_deref().unwrap_or_default(),
+                    );
+                    log::info!("Takion audit ECDH signature: version={}, matched={matches}", self.version);
+                }
                 let ack = Chunk::ack(self.remote_tag, c.sequence).encode();
                 let Some(kp) = self.keypair.as_ref() else { return };
                 let secret = match kp.shared_secret(&pub_key, self.version) {
@@ -301,6 +343,9 @@ impl Handshake {
                 self.remote = Some(Context::new(Direction::Remote, &self.cfg.handshake_key, &secret));
                 self.send(now, vec![ack]); // resent if the console repeats the Bang
                 self.state = State::AwaitStreamInfo;
+                if let Some(early) = self.early_stream_info.take() {
+                    self.handle_datagram(now, &early);
+                }
             }
             State::AwaitStreamInfo => {
                 let Some(m) = msg() else { return };
@@ -316,6 +361,7 @@ impl Handshake {
                 if si.resolution.is_empty() || si.audio_header.as_ref().is_none_or(|h| h.len() != 14) {
                     return;
                 }
+                self.stream_info_seq = Some(c.sequence);
                 self.stream_info = Some(si);
                 let p = self.protect(&Chunk::ack(self.remote_tag, c.sequence)); // first GMAC-protected packet
                 self.out.push_back(p);

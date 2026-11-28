@@ -145,6 +145,7 @@ pub struct DiscoveredConsole {
     pub addr: String,
     /// The paired console this is, if any.
     pub registered_id: Option<String>,
+    pub system_version: Option<String>,
 }
 
 pub fn status_text(s: Status) -> &'static str {
@@ -365,11 +366,8 @@ impl StreamOptions {
         if !matches!(self.fps, 30 | 60) {
             return Err(format!("unsupported frame rate {} (use 30 or 60)", self.fps));
         }
-        if !matches!(self.bitrate, -1 | 2000 | 6000 | 10000 | 15000) {
-            return Err(format!(
-                "unsupported bitrate {} (use automatic, 2000, 6000, 10000 or 15000 kbps)",
-                self.bitrate
-            ));
+        if self.bitrate != -1 && !(2_000..=100_000).contains(&self.bitrate) {
+            return Err(format!("unsupported bitrate {} (use automatic or 2000 through 100000 kbps)", self.bitrate));
         }
         if !matches!(self.upscale.as_str(), "off" | "1.33x" | "1.5x" | "2x" | "1440p" | "2160p") {
             return Err(format!(
@@ -620,6 +618,9 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(StreamOptions { hevc: true, hdr: true, ..ok.clone() }.validate().is_ok());
+        for bitrate in [2_000, 30_500, 100_000] {
+            assert!(StreamOptions { bitrate, ..ok.clone() }.validate().is_ok());
+        }
         assert!(StreamOptions { volume: 0, ..ok.clone() }.validate().is_ok());
         assert!(StreamOptions { volume: 100, ..ok.clone() }.validate().is_ok());
         // settings saved before volume existed still load, at full volume
