@@ -39,6 +39,7 @@ services:
       - sh
       - -ec
       - |
+        install -d -o builder -g builder /build/target /build/cargo /build/xwin
         runuser -u builder -- cargo xwin check --locked --target x86_64-pc-windows-msvc --workspace --tests
         runuser -u builder -- cargo xwin build --locked --target x86_64-pc-windows-msvc -p openps-app --features tauri/custom-protocol,psn-live
         cp /build/target/x86_64-pc-windows-msvc/debug/openps-app.exe /artifacts/openps-app.exe

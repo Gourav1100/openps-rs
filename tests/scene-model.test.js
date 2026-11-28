@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 
-const app = fs.readFileSync(path.join(__dirname, "..", "dist", "app.js"), "utf8");
+const app = fs.readFileSync(path.join(__dirname, "..", "dist", "app.js"), "utf8").replace(/\r\n/g, "\n");
 
 test("a notice says once that the scene model has loaded, whether it was announced or asked for", () => {
     const fn = app.match(/let sceneModelShown = false;\nfunction sceneModelReady\(\) \{[\s\S]*?\n\}/)?.[0];
