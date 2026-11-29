@@ -20,6 +20,8 @@ mod gamemaps;
 mod input;
 mod library;
 #[cfg(target_os = "macos")]
+mod microphone;
+#[cfg(target_os = "macos")]
 mod pads;
 mod paths;
 #[cfg(target_os = "macos")]
@@ -42,6 +44,7 @@ impl EventSink for TauriSink {
         #[cfg(target_os = "macos")]
         {
             input::on_event(&self.0, &event);
+            microphone::on_event(&self.0, &event);
             if let (Some(power), AppEvent::Session(state)) = (self.0.try_state::<power::DisplayAssertion>(), &event) {
                 power.update(matches!(state, openps_core::types::SessionState::Connected { .. }));
             }
@@ -349,6 +352,7 @@ fn app_info(dir: State<'_, DataDir>, core: State<'_, Core>) -> serde_json::Value
       "hevc": hevc,
       // physical controllers, key maps and keyboard/mouse play: only macOS has these backends so far
       "local_input": cfg!(target_os = "macos"),
+      "microphone": cfg!(target_os = "macos") && !demo_requested(),
       "data_dir": dir.0.display().to_string(),
       "display_hz": display_hz(),
       "metal": metal_available(),
@@ -815,6 +819,8 @@ pub fn run() {
             set_settings,
             set_volume,
             audio_status,
+            #[cfg(target_os = "macos")]
+            microphone::set_microphone,
             list_consoles,
             scan,
             wake,
@@ -922,7 +928,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 app.manage(power::DisplayAssertion::default());
-                power::observe_sleep(core.clone());
+                app.manage(microphone::State::default());
+                power::observe_sleep(core.clone(), app.handle().clone());
             }
             app.manage(core);
             // The input hub ignores input until it is told the window is focused: the window may already be key now, and then no
@@ -980,6 +987,8 @@ pub fn run() {
                     if !CLOSING.swap(true, std::sync::atomic::Ordering::SeqCst) {
                         let app = window.app_handle().clone();
                         std::thread::spawn(move || {
+                            #[cfg(target_os = "macos")]
+                            microphone::stop(&app);
                             let (tx, rx) = std::sync::mpsc::channel::<()>();
                             if let Some(core) = app.try_state::<Core>() {
                                 let core = core.inner().clone();

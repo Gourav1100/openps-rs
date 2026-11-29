@@ -241,3 +241,9 @@ Each session then writes `video-<time>.opsvid` there: every video frame the cons
 ## 6. Uninstall
 
 `scripts/uninstall.sh [--dest DIR] [--keep-data]`, or just delete `OpenPS.app`. All data is inside it.
+
+### Voice chat on macOS
+
+During a supported PS4 or PS5 session, click **Mic off** in the stream toolbar to enable experimental voice chat. macOS asks for microphone permission the first time. OpenPS uses the default input device and sends audio to the connected console. Click **Mic on** to mute it. The microphone also turns off on disconnect, sleep, or when the console blocks upstream audio. Each new session starts with the microphone off.
+
+If macOS denies access, allow OpenPS in **System Settings → Privacy & Security → Microphone**, then select **Mic off** again in the stream toolbar. The sound mute button controls the game's audio output independently.

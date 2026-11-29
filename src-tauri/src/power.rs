@@ -70,9 +70,10 @@ thread_local! {
 }
 
 /// Called once from Tauri setup on the main thread.
-pub(crate) fn observe_sleep(core: Core) {
+pub(crate) fn observe_sleep(core: Core, app: tauri::AppHandle) {
     let name = NSString::from_str("NSWorkspaceWillSleepNotification");
     let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        crate::microphone::stop(&app);
         openps_core::netlink::invalidate_link_cache();
         let _ = core.disconnect();
     });

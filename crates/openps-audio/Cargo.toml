@@ -12,3 +12,7 @@ openps-takion = { path = "../openps-takion" }
 
 [dev-dependencies]
 openps-testkit = { path = "../openps-testkit" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+opus = "0.3"
+audiopus_sys = { version = "0.2", features = ["static"] }

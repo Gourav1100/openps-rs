@@ -208,7 +208,13 @@ pub fn auto_kbps_for(host: &str, cancel: &AtomicBool) -> Option<i32> {
             return None;
         }
     };
-    let k = auto_kbps(&link);
+    let k = auto_kbps(&link).map(|rate| {
+        if link.medium == Medium::WiFi && std::env::var_os("OPENPS_EXPERIMENTAL_WIFI_CAP").is_some() {
+            rate.min(30_000)
+        } else {
+            rate
+        }
+    });
     log::info!(
         "auto bitrate: {} via {} ({:?}, {} Mbit/s, {}): {}",
         host,

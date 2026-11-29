@@ -80,17 +80,28 @@ pub struct Session {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyPosCounter {
     next: u64,
+    legacy_wrapped: bool,
 }
 impl KeyPosCounter {
     pub fn allocate(&mut self) -> u32 {
         let v = if self.next + 16 > 0x1_0000_0000 {
             self.next = 0;
+            self.legacy_wrapped = true;
             0
         } else {
             self.next
         };
         self.next += 16;
         v as u32
+    }
+
+    /// Transition a live legacy stream away from any range that a previous feedback packet could use.
+    pub fn begin_extended(&mut self, prior_encrypted_max: usize) -> bool {
+        if self.legacy_wrapped {
+            return false;
+        }
+        self.allocate_extended(prior_encrypted_max);
+        true
     }
 
     /// Reserve a distinct keystream span for compatibility trials with encrypted sends.

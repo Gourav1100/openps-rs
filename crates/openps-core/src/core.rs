@@ -931,6 +931,14 @@ impl Core {
                 Event::Haptic(h) => self.inner.media.haptic(h),
                 Event::PadOutput(p) => self.inner.media.pad_output(p),
                 Event::Message(message) => {
+                    if message.connection_quality.as_ref().and_then(|quality| quality.disable_upstream_audio)
+                        == Some(true)
+                    {
+                        self.inner.events.emit(AppEvent::Control {
+                            kind: "microphone_blocked".into(),
+                            detail: "The console disabled its microphone input.".into(),
+                        });
+                    }
                     if let Some(loss) = message.connection_quality.and_then(|quality| quality.loss_percent) {
                         counters.observe_loss(loss);
                     }
@@ -978,6 +986,21 @@ impl Core {
     pub fn request_keyframe(&self) -> Result<(), CoreError> {
         self.commander()?.request_idr();
         Ok(())
+    }
+
+    pub fn microphone_available(&self) -> bool {
+        matches!(self.session_state(), SessionState::Connected { .. })
+            && self.commander().is_ok_and(|commander| commander.microphone_available())
+    }
+
+    pub fn open_microphone(&self) -> Option<control::Microphone> {
+        if !matches!(self.session_state(), SessionState::Connected { .. }) {
+            return None;
+        }
+        let active = self.inner.active.lock_ok();
+        let active = active.as_ref()?;
+        let input = active.commander.as_ref()?.open_microphone()?;
+        control::Microphone::new(input, active.control.clone())
     }
 
     pub fn control(&self, cmd: ControlCommand) -> Result<(), CoreError> {
@@ -1173,6 +1196,29 @@ mod retry_tests {
         assert!(sends_congestion(-1));
         assert!(!sends_congestion(10_000));
         assert!(!sends_congestion(0));
+    }
+
+    #[test]
+    fn the_network_warning_ignores_bad_samples_and_requires_sustained_loss() {
+        let mut c = Counters::new();
+        for invalid in [f64::NAN, f64::INFINITY, -1.0, 101.0] {
+            c.observe_loss(invalid);
+        }
+        assert!(c.loss.is_none());
+        c.observe_loss(6.0);
+        c.observe_loss(8.0);
+        assert!(!c.poor_network);
+        c.observe_loss(5.0);
+        assert!(c.poor_network);
+        c.observe_loss(3.0);
+        assert!(c.poor_network, "avoid flickering at the high threshold");
+        c.observe_loss(2.0);
+        assert!(!c.poor_network);
+        c.loss = Some((100.0, Instant::now() - Duration::from_secs(4)));
+        c.consecutive_bad = 3;
+        c.poor_network = true;
+        c.observe_loss(7.0);
+        assert!(!c.poor_network, "a stale sample cannot make a new spike sustained");
     }
 
     #[test]

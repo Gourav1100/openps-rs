@@ -22,6 +22,40 @@ pub enum ControlCommand {
     RestMode,
 }
 
+/// The PCM encoder owns this lease. Dropping it closes the datagram path before notifying the console.
+pub struct Microphone {
+    input: openps_session::MicrophoneInput,
+    control: std::sync::mpsc::Sender<ControlCommand>,
+}
+
+impl Microphone {
+    pub(crate) fn new(
+        input: openps_session::MicrophoneInput,
+        control: std::sync::mpsc::Sender<ControlCommand>,
+    ) -> Option<Self> {
+        let microphone = Self { input, control };
+        microphone.control.send(ControlCommand::MicRequest).ok()?;
+        microphone.control.send(ControlCommand::MicStatus { muted: false }).ok()?;
+        Some(microphone)
+    }
+
+    pub fn send(&self, frame: openps_stream::MicrophoneFrame) -> bool {
+        self.input.send(frame)
+    }
+
+    pub fn stop(&self) {
+        if self.input.stop() {
+            let _ = self.control.send(ControlCommand::MicStatus { muted: true });
+        }
+    }
+}
+
+impl Drop for Microphone {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub trait ControlLink: Send {
     fn version(&self) -> String;
     fn session_id(&self) -> String;

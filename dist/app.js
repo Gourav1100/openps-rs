@@ -1916,6 +1916,37 @@ async function toggleMute() {
   if (e) toast(e, "error");
 }
 $("mute-btn").onclick = toggleMute;
+
+let microphoneOn = false, microphoneRequest = 0;
+function paintMicrophone() {
+  const button = $("microphone-btn");
+  const version = S.session.takion_version;
+  button.hidden = !S.info.microphone || S.session.state !== "connected"
+    || ![9, 12, 13, 14].includes(version);
+  button.setAttribute("aria-pressed", String(microphoneOn));
+  button.setAttribute("aria-label", microphoneOn ? "Mute microphone" : "Enable microphone");
+  $("microphone-text").textContent = microphoneOn ? "Mic on" : "Mic off";
+}
+function resetMicrophone() {
+  microphoneRequest++;
+  microphoneOn = false;
+  $("microphone-btn").disabled = false;
+  paintMicrophone();
+}
+$("microphone-btn").onclick = async () => {
+  const request = ++microphoneRequest;
+  $("microphone-btn").disabled = true;
+  const [err, enabled] = await call("set_microphone", { enabled: !microphoneOn });
+  if (request !== microphoneRequest) return;
+  $("microphone-btn").disabled = false;
+  microphoneOn = !err && enabled === true;
+  paintMicrophone();
+  if (err) toast(err, "error");
+};
+listen("openps://microphone-off", ({ payload }) => {
+  resetMicrophone();
+  if (typeof payload === "string" && payload) toast(payload, "info");
+});
 let audioTimer = 0;
 async function pollAudio() {
   const [, a] = await call("audio_status");
@@ -2715,6 +2746,8 @@ function onSessionEvent(e) {
   if (SESSION_BUSY.includes(e.state)) S.flow = null; // the session itself drives the connect screen from here
   if (e.state === "connected") S.wakeRetry = null;
   S.session = e;
+  if (e.state === "connected") paintMicrophone();
+  else resetMicrophone();
   if (e.state === "connecting") $("hud-stats").replaceChildren();
   if (["idle", "closed", "failed"].includes(e.state)) {
     closeConsolePin();
@@ -2868,6 +2901,7 @@ $("log-copy").onclick = async () => {
 (async function main() {
   const [, info] = await call("app_info");
   if (info) S.info = info;
+  paintMicrophone();
   $("demo-badge").hidden = !S.info.demo;
   // what this platform cannot do is not shown at all (keyboard, mouse and controllers are macOS-only for now)
   for (const id of ["controls-section", "map-btn", "ps-btn"]) $(id).hidden = S.info.local_input === false;

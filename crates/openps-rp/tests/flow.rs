@@ -371,6 +371,50 @@ fn a_missing_session_id_fails_after_the_timeout() {
 }
 
 #[test]
+fn a_missing_control_response_restarts_init_once_and_uses_the_new_nonce() {
+    let Some(tables) = tables() else { return };
+    let server_tables = tables.clone();
+    let mut calls = 0;
+    let (port, worker) = serve(4, move |mut socket| {
+        let (_, path, headers, _) = read_request(&mut socket);
+        calls += 1;
+        match calls {
+            1 | 3 => {
+                assert!(path.ends_with("/init"));
+                let nonce = if calls == 1 { NONCE } else { [0x73; 16] };
+                reply(&mut socket, "200 OK", &[("RP-Nonce", b64().encode(nonce))], b"");
+            }
+            2 => {
+                assert!(path.ends_with("/ctrl"));
+                assert_eq!(socket.read(&mut [0]).unwrap(), 0, "old connection must be closed");
+            }
+            4 => {
+                assert!(path.ends_with("/ctrl"));
+                let rp_key = from_hex(RP_KEY).unwrap().try_into().unwrap();
+                let fresh = session_cipher(&server_tables, "1.0", &rp_key, &[0x73; 16]);
+                let mut auth = b64().decode(hdr(&headers, "RP-Auth").unwrap()).unwrap();
+                fresh.decrypt(&mut auth, 0);
+                assert_eq!(&auth[..8], &from_hex(REGIST_KEY).unwrap());
+                reply(&mut socket, "200 OK", &[], b"");
+            }
+            _ => panic!("unexpected retry"),
+        }
+    });
+    let registration = registered();
+    let p = OpenParams {
+        host: "127.0.0.1",
+        port,
+        device: DeviceType::Ps5,
+        version: "1.0",
+        registration: &registration,
+        streaming: StreamingType::Avc,
+    };
+    let timeouts = Timeouts { total: Duration::from_millis(250), ..fast() };
+    assert!(open_session(&tables, &p, &mut Seq(3), &timeouts).is_ok());
+    worker.join().unwrap();
+}
+
+#[test]
 fn unreachable_console_is_an_io_error_after_bounded_retries() {
     let Some(t) = tables() else { return };
     let l = TcpListener::bind("127.0.0.1:0").unwrap();

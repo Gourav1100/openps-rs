@@ -101,6 +101,62 @@ fn send_frame(con: &mut StreamConsole, link: &mut Link, id: u16, lose: &[usize])
 
 // ---- tests --------------------------------------------------------------------------------------------------------
 #[test]
+fn microphone_packets_use_session_keys_and_never_replay_pre_mute_audio() {
+    let (client, server) = mem_pair();
+    let (reply, received) = std::sync::mpsc::channel();
+    let console = console(server, move |mut con, link| {
+        let limit = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < limit {
+            if let Ok(Some(mut raw)) = link.source.recv(Duration::from_millis(25)) {
+                if raw[0] != 3 {
+                    continue;
+                }
+                let key_pos = u32::from_be_bytes(raw[14..18].try_into().unwrap());
+                let tag: [u8; 4] = raw[10..14].try_into().unwrap();
+                raw[10..14].fill(0);
+                assert_eq!(con.up.gmac(key_pos, &raw), tag);
+                let frame = u16::from_be_bytes(raw[3..5].try_into().unwrap());
+                con.up.ctr_xor(u64::from(key_pos) + 16, &mut raw[20..]);
+                reply.send((frame, key_pos, raw.split_off(20))).unwrap();
+                if frame == 2 {
+                    let mut quality = TakionMessage::of_type(msg_type::CONNECTION_QUALITY);
+                    quality.connection_quality = Some(openps_takion::proto::ConnectionQualityPayload {
+                        disable_upstream_audio: Some(true),
+                        ..Default::default()
+                    });
+                    link.sink.send(&con.message(&quality).1).unwrap();
+                }
+            }
+        }
+    });
+    let h = connect(client, params());
+    let commander = h.commander();
+    wait_for(&h, Duration::from_secs(5), |n| matches!(n, Notice::Connected { .. }));
+    assert!(received.recv_timeout(Duration::from_millis(30)).is_err(), "starts muted");
+    let input = commander.open_microphone().unwrap();
+    assert!(input.send([1; 40]));
+    let first = received.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(first.0, 1);
+    assert_eq!(first.2, vec![1; 120]);
+    assert!(input.stop());
+    assert!(!input.send([2; 40]));
+    assert!(received.recv_timeout(Duration::from_millis(30)).is_err());
+    let resumed = commander.open_microphone().unwrap();
+    assert!(resumed.send([3; 40]));
+    let second = received.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(second.0, 2);
+    assert!(second.1 - first.1 >= 136, "mic keystream ranges cannot overlap");
+    assert_eq!(second.2, vec![3; 120]);
+    wait_for(&h, Duration::from_secs(1), |n| matches!(n, Notice::Event(Event::Message(_))));
+    assert!(!resumed.send([4; 40]), "the remote prohibition closes the capture lease");
+    assert!(commander.open_microphone().is_none());
+    h.disconnect();
+    h.join();
+    drop(received);
+    console.join().unwrap();
+}
+
+#[test]
 fn full_session_video_input_and_clean_shutdown() {
     let (client, server) = mem_pair();
     let console = console(server, |mut con, link| {

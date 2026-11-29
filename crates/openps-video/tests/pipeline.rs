@@ -161,3 +161,31 @@ fn a_rebuilt_decoder_session_resumes_at_the_next_keyframe() {
     assert_eq!(dec.decode_annex_b(&us[15].data, 4500).unwrap().len(), 1, "the next keyframe resumes output");
     assert_eq!(dec.decode_annex_b(&us[16].data, 6000).unwrap().len(), 1);
 }
+
+#[test]
+fn an_advertised_profile_switch_waits_for_a_keyframe_and_unknown_profiles_are_ignored() {
+    let mut pipeline = Pipeline::new();
+    pipeline.set_profile_switching(true);
+    let mut profiles = info(&header_of(Codec::H264, "h264.annexb"));
+    profiles.resolution.push(info(&header_of(Codec::Hevc, "hevc.annexb")).resolution.remove(0));
+    pipeline.configure(&profiles).unwrap();
+    let h264 = units(Codec::H264, "h264.annexb");
+    assert_eq!(pipeline.push(&h264[0]).pictures.len(), 1);
+    let mut hevc = units(Codec::Hevc, "hevc.annexb");
+    for unit in &mut hevc {
+        unit.adaptive_index = 1;
+        unit.id = unit.id.wrapping_add(1);
+    }
+    assert!(pipeline.push(&hevc[1]).request_keyframe);
+    assert_eq!(pipeline.codec(), Some(Codec::H264));
+    let mut unknown = hevc[0].clone();
+    unknown.adaptive_index = 7;
+    assert!(pipeline.push(&unknown).pictures.is_empty());
+    assert_eq!(pipeline.push(&hevc[0]).pictures.len(), 1);
+    assert_eq!(pipeline.codec(), Some(Codec::Hevc));
+    assert_eq!(pipeline.push(&hevc[1]).pictures.len(), 1);
+    let mut back = h264[0].clone();
+    back.id = 3;
+    assert_eq!(pipeline.push(&back).pictures.len(), 1);
+    assert_eq!(pipeline.codec(), Some(Codec::H264));
+}

@@ -6,3 +6,6 @@ pub mod stream;
 pub mod video;
 
 pub use stream::{Event, Stream, StreamConfig};
+
+mod microphone;
+pub use microphone::{MicrophoneFrame, MICROPHONE_FRAME_BYTES};

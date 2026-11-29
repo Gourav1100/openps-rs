@@ -315,11 +315,13 @@ impl Runner {
         let version = session.takion_version;
         let info = Box::new(session.stream_info.clone());
         let mut stream = Stream::new(session, params.stream.clone());
+        self.shared.microphone.set_supported(stream.microphone_supported());
         let exit = if self.out.lifecycle(Notice::Connected { takion_version: version, stream_info: info }) {
             self.stream_loop(&mut stream, params)
         } else {
             Exit::Closed(None)
         };
+        self.shared.microphone.disable();
         if !matches!(exit, Exit::PeerClosed(_)) {
             stream.disconnect();
             let _ = self.flush(&mut stream);
@@ -331,10 +333,30 @@ impl Runner {
         let mut last_rx = self.now();
         let idle_s = sane_idle_timeout(params.idle_timeout_s);
         let mut need_idr = false;
+        let mut mic_epoch = None;
+        let mut next_mic = 0.0;
         loop {
             let now = self.now();
             if let Err(e) = self.flush(stream) {
                 return Exit::Failed(e);
+            }
+            if now >= next_mic {
+                next_mic = now + 0.010;
+                let shared = self.shared.clone();
+                let result = shared.microphone.consume(|epoch, frame| {
+                    if mic_epoch != epoch {
+                        stream.reset_microphone_history();
+                        mic_epoch = epoch;
+                    }
+                    let Some(frame) = frame else { return Ok(true) };
+                    let Some(packet) = stream.microphone_packet(frame) else { return Ok(false) };
+                    self.send_all(std::iter::once(packet)).map(|()| true)
+                });
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self.shared.microphone.disable(),
+                    Err(e) => return Exit::Failed(e),
+                }
             }
             if now - last_rx > idle_s {
                 return Exit::Failed(format!("console stopped responding for {idle_s:.0} s"));
@@ -342,9 +364,23 @@ impl Runner {
             match self.recv(TICK) {
                 Ok(Some(Msg::Datagram(d))) => {
                     let now = self.now();
-                    last_rx = now;
                     self.shared.datagrams_in.fetch_add(1, Ordering::Relaxed);
-                    for ev in stream.handle_datagram(now, &d) {
+                    let events = stream.handle_datagram(now, &d);
+                    if stream.last_datagram_active() {
+                        last_rx = now;
+                    }
+                    for ev in events {
+                        if let Event::Message(message) = &ev {
+                            if let Some(disabled) =
+                                message.connection_quality.as_ref().and_then(|q| q.disable_upstream_audio)
+                            {
+                                if disabled {
+                                    self.shared.microphone.disable();
+                                } else {
+                                    self.shared.microphone.set_supported(stream.microphone_supported());
+                                }
+                            }
+                        }
                         if let Event::Disconnected(reason) = &ev {
                             let reason = reason.clone();
                             self.out.media(ev);

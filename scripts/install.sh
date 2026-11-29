@@ -58,6 +58,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/openps-app "$app/Contents/MacOS/openps-app"
 cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+cp src-tauri/resources/opus-notices.txt "$app/Contents/Resources/opus-notices.txt"
 # the scene model (key maps that follow what the picture shows); without it the switch says it is not installed
 [[ -d assets/models ]] && cp -R assets/models "$app/Contents/Resources/models" ||
   echo "note: no assets/models, so the scene switch stays unavailable (tools/scene-context/train.sh builds it; everything else works)"
@@ -76,6 +77,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>${version:-0.5.0}</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>OpenPS sends microphone audio to your console when you enable voice chat.</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
 <key>GCSupportsGameMode</key><true/>
 <key>LSSupportsGameMode</key><true/>
@@ -87,7 +89,7 @@ PLIST
 # code hash, so macOS asks again for Local Network access after a rebuild; a certificate in OPENPS_SIGN_IDENTITY (not for distribution
 # either unless it is a Developer ID) keeps the permission.
 sign_id=${OPENPS_SIGN_IDENTITY:--}
-codesign --force --deep --sign "$sign_id" --identifier app.openps.client "$app" ||
+codesign --force --deep --sign "$sign_id" --identifier app.openps.client --entitlements src-tauri/Entitlements.plist "$app" ||
   echo "note: signing failed; the app may need right-click > Open the first time, and Local Network access is asked for again"
 data="$app/Contents/MacOS/openps-data"
 if [[ -n $keep ]]; then mv "$keep/openps-data" "$data"; rmdir "$keep"; else mkdir -m 700 -p "$data"; fi

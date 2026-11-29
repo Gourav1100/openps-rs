@@ -13,6 +13,7 @@ pub mod msg_type {
     pub const SENKUSHA: i32 = 12;
     pub const STREAM_INFO: i32 = 13;
     pub const STREAM_INFO_ACK: i32 = 14;
+    pub const CONNECTION_QUALITY: i32 = 16;
     pub const CONTROLLER_CONNECTION: i32 = 21;
     pub const IDR_REQUEST: i32 = 25;
     pub const TAKION_PROTOCOL_REQUEST: i32 = 31;
