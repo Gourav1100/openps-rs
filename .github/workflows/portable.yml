@@ -54,6 +54,9 @@ jobs:
       - run: cargo test --locked -p openps-app -p openps-core -p openps-psn -p openps-gamepad --features psn-live -- --test-threads=2
       - if: runner.os == 'macOS'
         run: cargo test --locked -p openps-macinput
+      - name: Test the macOS microphone encoder
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p openps-audio --lib microphone::tests
       - if: runner.os == 'macOS'
         run: cargo build --locked --release -p openps-app --features tauri/custom-protocol,psn-live
       - if: runner.os == 'Windows'
