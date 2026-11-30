@@ -304,6 +304,9 @@ impl StreamOptions {
                 (true, _) => 20,
             };
         }
+        if self.settings_version < 6 && matches!(self.bitrate, 2_000 | 6_000 | 10_000) {
+            self.bitrate = 15_000;
+        }
         self.settings_version = SETTINGS_VERSION;
         self
     }
@@ -530,10 +533,10 @@ mod tests {
     }
 
     #[test]
-    fn saved_manual_bitrates_remain_valid_after_migration() {
-        for bitrate in [2_000, 6_000, 10_000, 30_500] {
+    fn retired_manual_presets_migrate_to_15_mbit() {
+        for bitrate in [2_000, 6_000, 10_000] {
             let options = StreamOptions { bitrate, settings_version: 5, ..Default::default() }.migrated();
-            assert_eq!(options.bitrate, bitrate);
+            assert_eq!(options.bitrate, 15_000, "{bitrate}");
             assert_eq!(options.settings_version, SETTINGS_VERSION);
             assert!(options.validate().is_ok());
         }

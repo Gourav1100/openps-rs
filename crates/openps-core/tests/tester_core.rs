@@ -486,17 +486,26 @@ fn set_settings_rejects_garbage_without_touching_the_stored_value() {
 }
 
 #[test]
-fn legacy_custom_bitrates_survive_loading_saved_settings() {
+fn legacy_presets_migrate_and_custom_bitrates_survive_loading() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("state.json");
-    for bitrate in [2_000, 6_000, 10_000, 30_500] {
-        let options = StreamOptions { bitrate, settings_version: 5, volume: 35, ..Default::default() };
+    let current = openps_core::types::SETTINGS_VERSION;
+    for (bitrate, settings_version, expected) in [
+        (2_000, 5, 15_000),
+        (6_000, 5, 15_000),
+        (10_000, 5, 15_000),
+        (30_500, 5, 30_500),
+        (2_000, current, 2_000),
+        (6_000, current, 6_000),
+        (10_000, current, 10_000),
+    ] {
+        let options = StreamOptions { bitrate, settings_version, volume: 35, ..Default::default() };
         std::fs::write(&p, serde_json::json!({ "settings": options }).to_string()).unwrap();
         let store = ConsoleStore::open(&p).unwrap();
-        let saved = store.settings().expect("a valid custom bitrate keeps the saved preferences");
-        assert_eq!(saved.bitrate, bitrate);
+        let saved = store.settings().expect("bitrate migration keeps the saved preferences");
+        assert_eq!(saved.bitrate, expected, "rate {bitrate}, settings version {settings_version}");
         assert_eq!(saved.volume, 35);
-        assert_eq!(saved.settings_version, openps_core::types::SETTINGS_VERSION);
+        assert_eq!(saved.settings_version, current);
     }
 }
 
