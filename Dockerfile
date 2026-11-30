@@ -30,6 +30,9 @@ RUN mkdir -p target/tmp
 
 FROM windows-tools AS windows
 COPY --chown=builder:builder . .
-ENV CARGO_HOME=/build/cargo
+# Limit peak rustc memory when cargo-xwin compiles the Windows bindings.
+ENV CARGO_HOME=/build/cargo \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_BUILD_JOBS=1
 USER builder
 RUN mkdir -p target/tmp
