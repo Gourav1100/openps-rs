@@ -186,7 +186,7 @@ struct Inner {
 }
 
 /// `host -> kbit/s to request`, or `None` for the resolution default.
-type AutoProbe = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync>;
+type AutoProbe = Arc<dyn Fn(&str, &AtomicBool) -> Option<i32> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Core {
@@ -235,7 +235,7 @@ impl Core {
 
     /// Replace how Auto bitrate decides what to ask for (tests; embedders with better knowledge of the network).
     pub fn set_auto_bitrate_probe(&self, f: impl Fn(&str) -> Option<i32> + Send + Sync + 'static) {
-        *self.inner.auto_probe.lock_ok() = Arc::new(f);
+        *self.inner.auto_probe.lock_ok() = Arc::new(move |host, _| f(host));
     }
 
     /// How long a connected session may show no picture before it fails (tests shorten it).
@@ -301,6 +301,7 @@ impl Core {
                 status: status_text(c.status).into(),
                 addr: c.addr.to_string(),
                 registered_id: known.then_some(id),
+                system_version: c.system_version,
             });
         }
         drop(store);
@@ -641,12 +642,18 @@ impl Core {
         stop_control: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
     ) {
-        let auto = if opts.bitrate == -1 {
-            let probe = self.inner.auto_probe.lock_ok().clone();
-            probe(&host)
-        } else {
-            None
-        };
+        let mut probe = None;
+        if opts.bitrate == -1 {
+            let measure = self.inner.auto_probe.lock_ok().clone();
+            let host = host.clone();
+            let cancel = cancel.clone();
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(measure(&host, &cancel));
+            });
+            probe = Some(rx);
+        }
+        let mut auto = None;
         let mut terminal = self.drive_once(
             rec.clone(),
             secrets.clone(),
@@ -655,7 +662,8 @@ impl Core {
             ctl_rx,
             &stop_control,
             &cancel,
-            auto,
+            &mut auto,
+            probe,
         );
         let decoder_failed = matches!(&terminal, SessionState::Failed { reason } if reason == picture::DECODER_REASON);
         if decoder_failed && (opts.hevc || opts.hdr) {
@@ -682,7 +690,7 @@ impl Core {
         opts: StreamOptions,
         stop_control: &Arc<AtomicBool>,
         cancel: &Arc<AtomicBool>,
-        auto_kbps: Option<i32>,
+        mut auto_kbps: Option<i32>,
     ) -> SessionState {
         let end = Instant::now() + Duration::from_secs_f64(self.inner.settle_s.clamp(0.0, 60.0));
         while Instant::now() < end && !cancel.load(Ordering::Relaxed) {
@@ -698,7 +706,7 @@ impl Core {
         }
         stop_control.store(false, Ordering::Relaxed);
         self.set_state(SessionState::Connecting);
-        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, auto_kbps)
+        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, &mut auto_kbps, None)
     }
 
     /// One attempt: sets up, runs and tears down a session, reporting every step. Returns how it ended.
@@ -712,9 +720,9 @@ impl Core {
         ctl_rx: std::sync::mpsc::Receiver<ControlCommand>,
         stop_control: &Arc<AtomicBool>,
         cancel: &Arc<AtomicBool>,
-        auto_kbps: Option<i32>,
+        auto_kbps: &mut Option<i32>,
+        probe: Option<std::sync::mpsc::Receiver<Option<i32>>>,
     ) -> SessionState {
-        let end = |_: &Core, s: SessionState| s;
         let device: DeviceType = rec.device.into();
         let reg = Registered {
             device,
@@ -729,24 +737,45 @@ impl Core {
             (Device::Ps5, true, false) => StreamingType::HevcSdr,
             _ => StreamingType::Avc,
         };
-        let control = match self.inner.backend.open_control(&host, device, &rec.version, &reg, streaming) {
+        let opened = self.inner.backend.open_control(&host, device, &rec.version, &reg, streaming);
+        if cancel.load(Ordering::Relaxed) {
+            return SessionState::Closed { reason: None };
+        }
+        let mut control = match opened {
             Ok(c) => c,
-            Err(e) => return end(self, SessionState::Failed { reason: CoreError::from(e).to_string() }),
+            Err(e) => {
+                if let Some(rx) = probe {
+                    *auto_kbps = rx.recv_timeout(Duration::from_millis(100)).ok().flatten();
+                }
+                return SessionState::Failed { reason: CoreError::from(e).to_string() };
+            }
         };
         if control.info().prohibited {
-            return end(self, SessionState::Failed { reason: "the console currently does not allow streaming".into() });
+            return SessionState::Failed { reason: "the console currently does not allow streaming".into() };
         }
-        let (session_id, cipher, version_used) = (control.session_id(), control.cipher(), control.version());
+        let session_id = match control::await_session_id(&mut *control, &ctl_rx, cancel, &*self.inner.events) {
+            Ok(Some(id)) => id,
+            Ok(None) => return SessionState::Closed { reason: None },
+            Err(e) => return SessionState::Failed { reason: e.to_string() },
+        };
+        if let Some(rx) = probe {
+            *auto_kbps = rx.recv_timeout(Duration::from_millis(150)).ok().flatten();
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return SessionState::Closed { reason: None };
+        }
+        let (cipher, version_used) = (control.cipher(), control.version());
         if version_used != rec.version {
             let _ = self.inner.store.lock_ok().upsert(ConsoleRecord { version: version_used, ..rec.clone() });
             // remember what worked
         }
         let (stream_link, test_link) = match self.inner.backend.open_links(&host) {
             Ok(l) => l,
-            Err(e) => return end(self, SessionState::Failed { reason: format!("cannot open network sockets: {e}") }),
+            Err(e) => return SessionState::Failed { reason: format!("cannot open network sockets: {e}") },
         };
 
         let ps5 = rec.device == Device::Ps5;
+        let auto_kbps = *auto_kbps;
         let (o, sid) = (opts.clone().migrated(), session_id); // always 60 fps
         let mut params = ConnectParams::new(
             move |info: &NetworkInfo| HandshakeConfig {
@@ -887,7 +916,20 @@ impl Core {
                 Event::Audio(a) => self.inner.media.audio(a),
                 Event::Haptic(h) => self.inner.media.haptic(h),
                 Event::PadOutput(p) => self.inner.media.pad_output(p),
-                Event::Message(_) | Event::Disconnected(_) => {}
+                Event::Message(message) => {
+                    if message.connection_quality.as_ref().and_then(|quality| quality.disable_upstream_audio)
+                        == Some(true)
+                    {
+                        self.inner.events.emit(AppEvent::Control {
+                            kind: "microphone_blocked".into(),
+                            detail: "The console disabled its microphone input.".into(),
+                        });
+                    }
+                    if let Some(loss) = message.connection_quality.and_then(|quality| quality.loss_percent) {
+                        counters.observe_loss(loss);
+                    }
+                }
+                Event::Disconnected(_) => {}
             },
             Notice::Failed(reason) => return Some(SessionState::Failed { reason }),
             Notice::Closed(reason) => return Some(SessionState::Closed { reason }),
@@ -932,6 +974,21 @@ impl Core {
         Ok(())
     }
 
+    pub fn microphone_available(&self) -> bool {
+        matches!(self.session_state(), SessionState::Connected { .. })
+            && self.commander().is_ok_and(|commander| commander.microphone_available())
+    }
+
+    pub fn open_microphone(&self) -> Option<control::Microphone> {
+        if !matches!(self.session_state(), SessionState::Connected { .. }) {
+            return None;
+        }
+        let active = self.inner.active.lock_ok();
+        let active = active.as_ref()?;
+        let input = active.commander.as_ref()?.open_microphone()?;
+        control::Microphone::new(input, active.control.clone())
+    }
+
     pub fn control(&self, cmd: ControlCommand) -> Result<(), CoreError> {
         let g = self.inner.active.lock_ok();
         g.as_ref().ok_or(CoreError::NotConnected)?.control.send(cmd).map_err(|_| CoreError::NotConnected)
@@ -942,7 +999,7 @@ impl Core {
             let g = self.inner.active.lock_ok();
             let a = g.as_ref().ok_or(CoreError::NotConnected)?;
             if a.commander.is_none() {
-                // still setting up (or between the attempts of the Auto retry): remember the request, the driver honours it
+                // still setting up or waiting to retry with H.264: remember the request for the driver
                 a.cancel.store(true, Ordering::Relaxed);
                 a.stop_control.store(true, Ordering::Relaxed);
             }
@@ -997,16 +1054,47 @@ struct Counters {
     frames: u64,
     bytes: u64,
     since: Instant,
+    loss: Option<(f64, Instant)>,
+    consecutive_bad: u8,
+    poor_network: bool,
 }
 
 impl Counters {
     fn new() -> Self {
-        Self { connected: None, video_seen: false, frames: 0, bytes: 0, since: Instant::now() }
+        Self {
+            connected: None,
+            video_seen: false,
+            frames: 0,
+            bytes: 0,
+            since: Instant::now(),
+            loss: None,
+            consecutive_bad: 0,
+            poor_network: false,
+        }
     }
 
     /// Start a new one-second sample; what describes the session as a whole stays.
     fn next_sample(&mut self) {
-        *self = Self { connected: self.connected, video_seen: self.video_seen, ..Self::new() };
+        self.frames = 0;
+        self.bytes = 0;
+        self.since = Instant::now();
+    }
+
+    fn observe_loss(&mut self, loss: f64) {
+        if !(0.0..=100.0).contains(&loss) {
+            return;
+        }
+        if self.loss.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(3)) || loss <= 2.0 {
+            self.consecutive_bad = 0;
+            self.poor_network = false;
+        }
+        if loss >= 5.0 {
+            self.consecutive_bad = self.consecutive_bad.saturating_add(1);
+            self.poor_network |= self.consecutive_bad >= 3;
+        } else {
+            self.consecutive_bad = 0;
+        }
+        self.loss = Some((loss, Instant::now()));
     }
 
     fn maybe_emit(&mut self, events: &dyn EventSink, handle: &openps_session::Handle) {
@@ -1015,12 +1103,16 @@ impl Counters {
             return;
         }
         let s = handle.stats();
+        let packet_loss_percent =
+            self.loss.filter(|(_, at)| at.elapsed() <= Duration::from_secs(3)).map(|(loss, _)| loss);
         events.emit(AppEvent::Stats(StreamStats {
             fps: self.frames as f64 / dt,
             kbps: self.bytes as f64 * 8.0 / 1000.0 / dt,
             video_frames_dropped: s.video_frames_dropped,
             datagrams_in: s.datagrams_in,
             datagrams_out: s.datagrams_out,
+            packet_loss_percent,
+            poor_network: packet_loss_percent.is_some() && self.poor_network,
             input_states_coalesced: s.input_states_coalesced,
             input_capture_to_send_samples: s.input_capture_to_send_samples,
             input_capture_to_send_p50_us: s.input_capture_to_send_p50_us,
@@ -1048,6 +1140,29 @@ mod retry_tests {
         assert!(sends_congestion(-1));
         assert!(!sends_congestion(10_000));
         assert!(!sends_congestion(0));
+    }
+
+    #[test]
+    fn the_network_warning_ignores_bad_samples_and_requires_sustained_loss() {
+        let mut c = Counters::new();
+        for invalid in [f64::NAN, f64::INFINITY, -1.0, 101.0] {
+            c.observe_loss(invalid);
+        }
+        assert!(c.loss.is_none());
+        c.observe_loss(6.0);
+        c.observe_loss(8.0);
+        assert!(!c.poor_network);
+        c.observe_loss(5.0);
+        assert!(c.poor_network);
+        c.observe_loss(3.0);
+        assert!(c.poor_network, "avoid flickering at the high threshold");
+        c.observe_loss(2.0);
+        assert!(!c.poor_network);
+        c.loss = Some((100.0, Instant::now() - Duration::from_secs(4)));
+        c.consecutive_bad = 3;
+        c.poor_network = true;
+        c.observe_loss(7.0);
+        assert!(!c.poor_network, "a stale sample cannot make a new spike sustained");
     }
 
     #[test]

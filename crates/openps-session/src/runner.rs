@@ -117,6 +117,7 @@ struct Runner {
 
 enum Exit {
     Closed(Option<String>),
+    PeerClosed(Option<String>),
     Failed(String),
 }
 
@@ -174,7 +175,7 @@ impl Runner {
 
     fn finish(&mut self, exit: Exit) {
         match exit {
-            Exit::Closed(reason) => self.out.lifecycle(Notice::Closed(reason)),
+            Exit::Closed(reason) | Exit::PeerClosed(reason) => self.out.lifecycle(Notice::Closed(reason)),
             Exit::Failed(why) => self.out.lifecycle(Notice::Failed(why)),
         };
     }
@@ -282,12 +283,17 @@ impl Runner {
             while let Some(p) = hs.poll_transmit(now) {
                 pending.push(p);
             }
-            self.send_all(pending.into_iter()).map_err(Exit::Failed)?;
+            if let Err(error) = self.send_all(pending.into_iter()) {
+                self.disconnect_handshake(&mut hs);
+                return Err(Exit::Failed(error));
+            }
             if hs.is_complete() {
                 return Ok(hs.into_session().ok_or_else(|| "handshake completed without a session".to_string()));
             }
             if let Some(why) = hs.failed() {
-                return Ok(Err(why.to_string()));
+                let why = why.to_owned();
+                self.disconnect_handshake(&mut hs);
+                return Ok(Err(why));
             }
             let wait = hs.poll_timeout().map(|t| (t - self.now()).clamp(0.001, 0.25)).unwrap_or(0.05);
             match self.recv(Duration::from_secs_f64(wait)) {
@@ -295,12 +301,24 @@ impl Runner {
                     self.shared.datagrams_in.fetch_add(1, Ordering::Relaxed);
                     hs.handle_datagram(self.now(), &d);
                 }
-                Ok(Some(Msg::Cmd(Command::Disconnect))) | Err(()) => return Err(Exit::Closed(None)),
+                Ok(Some(Msg::Cmd(Command::Disconnect))) | Err(()) => {
+                    self.disconnect_handshake(&mut hs);
+                    return Err(Exit::Closed(None));
+                }
                 Ok(Some(Msg::Cmd(_))) => {} // pad input before the stream exists is dropped
                 Ok(Some(Msg::Pad(..))) => unreachable!("recv unwraps pad messages"),
-                Ok(Some(Msg::LinkClosed(e))) => return Err(Exit::Failed(format!("link closed: {e}"))),
+                Ok(Some(Msg::LinkClosed(e))) => {
+                    self.disconnect_handshake(&mut hs);
+                    return Err(Exit::Failed(format!("link closed: {e}")));
+                }
                 Ok(None) => {}
             }
+        }
+    }
+
+    fn disconnect_handshake(&mut self, hs: &mut Handshake) {
+        if let Some(packet) = hs.disconnect_packet() {
+            let _ = self.send_all(std::iter::once(packet));
         }
     }
 
@@ -309,16 +327,48 @@ impl Runner {
         let version = session.takion_version;
         let info = Box::new(session.stream_info.clone());
         let mut stream = Stream::new(session, params.stream.clone());
-        if !self.out.lifecycle(Notice::Connected { takion_version: version, stream_info: info }) {
-            return Exit::Closed(None);
+        self.shared.microphone.set_supported(stream.microphone_supported());
+        let exit = if self.out.lifecycle(Notice::Connected { takion_version: version, stream_info: info }) {
+            self.stream_loop(&mut stream, params)
+        } else {
+            Exit::Closed(None)
+        };
+        self.shared.microphone.disable();
+        if !matches!(exit, Exit::PeerClosed(_)) {
+            stream.disconnect();
+            let _ = self.flush(&mut stream);
         }
+        exit
+    }
+
+    fn stream_loop(&mut self, stream: &mut Stream, params: &ConnectParams) -> Exit {
         let mut last_rx = self.now();
         let idle_s = sane_idle_timeout(params.idle_timeout_s);
         let mut need_idr = false;
+        let mut mic_epoch = None;
+        let mut next_mic = 0.0;
         loop {
             let now = self.now();
-            if let Err(e) = self.flush(&mut stream) {
+            if let Err(e) = self.flush(stream) {
                 return Exit::Failed(e);
+            }
+            if now >= next_mic {
+                next_mic = now + 0.010;
+                let shared = self.shared.clone();
+                let result = shared.microphone.consume(|epoch, frame| {
+                    if mic_epoch != epoch {
+                        stream.reset_microphone_history();
+                        mic_epoch = epoch;
+                    }
+                    let Some(frame) = frame else { return Ok(true) };
+                    let Some(packet) = stream.microphone_packet(frame) else { return Ok(false) };
+                    self.send_all(std::iter::once(packet)).map(|()| true)
+                });
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self.shared.microphone.disable(),
+                    Err(e) => return Exit::Failed(e),
+                }
             }
             if now - last_rx > idle_s {
                 return Exit::Failed(format!("console stopped responding for {idle_s:.0} s"));
@@ -326,14 +376,28 @@ impl Runner {
             match self.recv(TICK) {
                 Ok(Some(Msg::Datagram(d))) => {
                     let now = self.now();
-                    last_rx = now;
                     self.shared.datagrams_in.fetch_add(1, Ordering::Relaxed);
-                    for ev in stream.handle_datagram(now, &d) {
+                    let events = stream.handle_datagram(now, &d);
+                    if stream.last_datagram_active() {
+                        last_rx = now;
+                    }
+                    for ev in events {
+                        if let Event::Message(message) = &ev {
+                            if let Some(disabled) =
+                                message.connection_quality.as_ref().and_then(|q| q.disable_upstream_audio)
+                            {
+                                if disabled {
+                                    self.shared.microphone.disable();
+                                } else {
+                                    self.shared.microphone.set_supported(stream.microphone_supported());
+                                }
+                            }
+                        }
                         if let Event::Disconnected(reason) = &ev {
                             let reason = reason.clone();
                             self.out.media(ev);
-                            let _ = self.flush(&mut stream);
-                            return Exit::Closed(reason);
+                            let _ = self.flush(stream);
+                            return Exit::PeerClosed(reason);
                         }
                         let is_video = matches!(ev, Event::Video(_));
                         if !self.out.media(ev) && is_video {
@@ -346,7 +410,7 @@ impl Runner {
                     match cmd {
                         Command::Pad { pad, state } => {
                             stream.update_pad(now, pad, &state);
-                            if let Err(e) = self.flush_input(&mut stream, state.captured_at) {
+                            if let Err(e) = self.flush_input(stream, state.captured_at) {
                                 return Exit::Failed(e);
                             }
                         }
@@ -355,11 +419,7 @@ impl Runner {
                             stream.update_sensors(pad, gyro, accel, orientation)
                         }
                         Command::RequestIdr => stream.request_idr(now),
-                        Command::Disconnect => {
-                            stream.disconnect();
-                            let _ = self.flush(&mut stream);
-                            return Exit::Closed(None);
-                        }
+                        Command::Disconnect => return Exit::Closed(None),
                     }
                 }
                 Ok(Some(Msg::LinkClosed(e))) => return Exit::Failed(format!("link closed: {e}")),

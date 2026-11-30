@@ -22,7 +22,9 @@
 //!   capture in the coalesced batch (a conservative bound), so retained button edges do not appear artificially young.
 
 pub mod link;
+mod microphone;
 mod runner;
+pub use microphone::MicrophoneInput;
 
 use openps_input::state::ControllerState;
 use openps_stream::{Event, StreamConfig};
@@ -189,6 +191,7 @@ impl InputLatency {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) stop: AtomicBool,
+    pub(crate) microphone: microphone::Slot,
     /// Notices queued but not yet taken by the application.
     pub(crate) queued: AtomicUsize,
     /// Datagrams/commands queued for the runner.
@@ -267,6 +270,14 @@ impl Commander {
         }
     }
 
+    pub fn microphone_available(&self) -> bool {
+        self.shared.microphone.supported()
+    }
+
+    pub fn open_microphone(&self) -> Option<MicrophoneInput> {
+        self.shared.microphone.open()
+    }
+
     pub fn set_pad(&self, pad: usize, state: ControllerState) {
         self.send(Command::Pad { pad, state });
     }
@@ -276,6 +287,7 @@ impl Commander {
     }
 
     pub fn disconnect(&self) {
+        self.shared.microphone.disable();
         self.send(Command::Disconnect);
     }
 }
@@ -368,6 +380,7 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        self.shared.microphone.disable();
         // Best effort: end the session without blocking the caller. Threads exit on their own.
         // the runner decrements `inbound` for every message it takes, so account for this one
         self.shared.inbound.fetch_add(1, Ordering::Relaxed);

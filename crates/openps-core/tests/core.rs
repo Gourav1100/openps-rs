@@ -31,6 +31,7 @@ const MAC: &str = "AA:BB:CC:DD:EE:01";
 struct FakeControl {
     prohibited: bool,
     version: &'static str,
+    sent: Arc<Mutex<Vec<ControlCommand>>>,
 }
 
 impl ControlLink for FakeControl {
@@ -53,7 +54,8 @@ impl ControlLink for FakeControl {
         std::thread::sleep(timeout.min(Duration::from_millis(10)));
         Ok(vec![])
     }
-    fn send(&mut self, _: ControlCommand) -> io::Result<()> {
+    fn send(&mut self, command: ControlCommand) -> io::Result<()> {
+        self.sent.lock().unwrap().push(command);
         Ok(())
     }
 }
@@ -66,6 +68,7 @@ struct Fake {
     wakes: Mutex<Vec<(DeviceType, IpAddr, String)>>,
     control_error: Mutex<Option<ClientError>>,
     control_calls: std::sync::atomic::AtomicUsize,
+    control_sent: Arc<Mutex<Vec<ControlCommand>>>,
     prohibited: AtomicBool,
     control_version: Mutex<Option<&'static str>>,
     /// Consoles serving the next `open_links` call.
@@ -105,7 +108,11 @@ impl Backend for Fake {
             return Err(e);
         }
         let v = self.control_version.lock().unwrap().unwrap_or(if version == "1.0" { "1.0" } else { "10.0" });
-        Ok(Box::new(FakeControl { prohibited: self.prohibited.load(Ordering::Relaxed), version: v }))
+        Ok(Box::new(FakeControl {
+            prohibited: self.prohibited.load(Ordering::Relaxed),
+            version: v,
+            sent: self.control_sent.clone(),
+        }))
     }
     fn open_links(&self, _: &str) -> io::Result<(Link, Link)> {
         let (mut stream_client, stream_server) = mem_pair();
@@ -394,6 +401,7 @@ fn scan_marks_paired_consoles_and_refreshes_their_address() {
             host_id: "aabbccddee01".into(),
             host_name: "Den".into(),
             status: Status::Standby,
+            system_version: None,
             addr: "10.0.0.77".parse().unwrap(),
         },
         Console {
@@ -401,6 +409,7 @@ fn scan_marks_paired_consoles_and_refreshes_their_address() {
             host_id: "112233445566".into(),
             host_name: "Other".into(),
             status: Status::Ready,
+            system_version: None,
             addr: "10.0.0.8".parse().unwrap(),
         },
     ];
@@ -800,6 +809,7 @@ fn text_from_the_network_is_cleaned_and_bounded_before_it_is_stored_or_shown() {
         host_id: "aabbccddee09".into(),
         host_name: format!("<img src=x onerror=alert(1)>\u{0}{}", "y".repeat(400)),
         status: Status::Ready,
+        system_version: None,
         addr: "10.0.0.77".parse().unwrap(),
     }];
     let found = r.core.scan(&[]).unwrap();
@@ -821,7 +831,11 @@ fn a_failed_attempt_with_a_large_auto_request_is_reported_not_retried() {
     r.core.connect(&rec.id, StreamOptions { bitrate: -1, ..Default::default() }).unwrap();
     assert!(r.core.wait_idle(Duration::from_secs(5)));
     assert_eq!(r.fake.control_calls.load(Ordering::Relaxed), 1, "no retry");
-    assert_eq!(*asked.lock().unwrap(), vec!["10.0.0.9".to_string()], "the link was looked at for the console's address");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        vec!["10.0.0.9".to_string()],
+        "the link was looked at for the console's address"
+    );
     assert!(matches!(r.core.session_state(), SessionState::Failed { .. }));
 }
 
@@ -1046,4 +1060,34 @@ fn a_decoder_that_shows_nothing_for_hevc_is_retried_once_with_h264() {
     );
     assert!(matches!(core.session_state(), SessionState::Failed { .. }), "the blind sink fails H.264 too");
     fake.stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn voice_chat_announces_enable_and_mute_on_the_active_control_link() {
+    let r = rig();
+    let rec = paired(&r);
+    r.fake.serve.store(true, Ordering::Relaxed);
+    assert!(r.core.open_microphone().is_none());
+    r.core.connect(&rec.id, StreamOptions::default()).unwrap();
+    assert!(wait_state(&r, Duration::from_secs(15), |s| matches!(s, SessionState::Connected { .. })));
+    let microphone = r.core.open_microphone().expect("the negotiated session supports voice chat");
+    assert!(r.core.open_microphone().is_none(), "only one active capture");
+    microphone.stop();
+    drop(microphone);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while r.fake.control_sent.lock().unwrap().len() < 3 {
+        assert!(Instant::now() < deadline, "the control link did not receive all microphone commands");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        r.fake.control_sent.lock().unwrap().as_slice(),
+        &[
+            ControlCommand::MicRequest,
+            ControlCommand::MicStatus { muted: false },
+            ControlCommand::MicStatus { muted: true },
+        ]
+    );
+    r.core.disconnect().unwrap();
+    assert!(r.core.wait_idle(Duration::from_secs(5)));
+    assert!(r.core.open_microphone().is_none());
 }

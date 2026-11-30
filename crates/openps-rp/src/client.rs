@@ -160,16 +160,11 @@ fn init_with_retries(p: &OpenParams, timeouts: &Timeouts) -> Result<([u8; 16], S
                 "session init retries exceeded the total deadline",
             )));
         }
-        let result: Result<[u8; 16], ClientError> = (|| {
-            let mut s = connect(addr, timeouts)?;
-            let (resp, _) = exchange(
-                &mut s,
-                &session::init_request(p.host, &p.registration.regist_key, &version),
-                NoLength::UntilClose,
-                timeouts,
-            )?;
-            session::parse_init_response(&resp).map_err(ClientError::Init)
-        })();
+        let mut bounded = timeouts.clone();
+        let remaining = give_up_at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        bounded.total = bounded.total.min(remaining);
+        bounded.connect = bounded.connect.min(remaining);
+        let result = init_once(addr, p, &version, &bounded);
         match result {
             Ok(nonce) => return Ok((nonce, version)),
             Err(ClientError::Io(_)) if io_left > 0 => {
@@ -192,6 +187,22 @@ fn init_with_retries(p: &OpenParams, timeouts: &Timeouts) -> Result<([u8; 16], S
     }
 }
 
+fn init_once(
+    addr: SocketAddr,
+    p: &OpenParams<'_>,
+    version: &str,
+    timeouts: &Timeouts,
+) -> Result<[u8; 16], ClientError> {
+    let mut socket = connect(addr, timeouts)?;
+    let (response, _) = exchange(
+        &mut socket,
+        &session::init_request(p.host, &p.registration.regist_key, version),
+        NoLength::UntilClose,
+        timeouts,
+    )?;
+    session::parse_init_response(&response).map_err(ClientError::Init)
+}
+
 /// `GET init`, derive the session cipher, `GET ctrl`, and return the live control channel.
 pub fn open_session(
     t: &KeyTables,
@@ -200,6 +211,26 @@ pub fn open_session(
     timeouts: &Timeouts,
 ) -> Result<ControlSession, ClientError> {
     let (nonce, version) = init_with_retries(p, timeouts)?;
+    let mut control_timeouts = timeouts.clone();
+    control_timeouts.total = timeouts.total.min(Duration::from_secs(5));
+    match open_control(t, p, rng, &control_timeouts, nonce, version.clone()) {
+        Err(ClientError::Io(e)) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+            // A response may have been lost. Start a fresh exchange so a replay never shares cipher state.
+            let nonce = init_once(resolve(p.host, p.port)?, p, &version, &control_timeouts)?;
+            open_control(t, p, rng, &control_timeouts, nonce, version)
+        }
+        result => result,
+    }
+}
+
+fn open_control(
+    t: &KeyTables,
+    p: &OpenParams<'_>,
+    rng: &mut impl RngCore,
+    timeouts: &Timeouts,
+    nonce: [u8; 16],
+    version: String,
+) -> Result<ControlSession, ClientError> {
     let cp = CtrlParams {
         host: p.host,
         version: &version,
@@ -229,20 +260,18 @@ pub fn open_session(
 
 impl ControlSession {
     /// Read frames until the session id arrives (or `timeout`). Keepalives are answered; other messages are kept
-    /// in `pending`. Falls back to `fallback` (e.g. unix seconds plus random text, as the app does) on timeout.
-    pub fn wait_for_session_id(
-        &mut self,
-        timeout: Duration,
-        fallback: impl FnOnce() -> String,
-    ) -> Result<&str, ClientError> {
+    /// in `pending`. A silent console returns a timeout.
+    pub fn wait_for_session_id(&mut self, timeout: Duration) -> Result<&str, ClientError> {
         let end = Instant::now() + timeout;
         let mut buf = [0u8; 2048];
         while self.session_id.is_none() {
             while let Some(m) = self.rx.next_message().map_err(ClientError::Frame)? {
                 match m {
-                    Inbound::SessionId(id) => self.session_id = Some(id),
+                    Inbound::SessionId(id) if !id.is_empty() => self.session_id = Some(id),
+                    Inbound::SessionId(_) => {}
                     Inbound::Keepalive => self.stream.write_all(&crate::ctrl::KEEPALIVE_REPLY)?,
-                    other => self.pending.push(other),
+                    other if self.pending.len() < 64 => self.pending.push(other),
+                    _ => {}
                 }
             }
             if self.session_id.is_some() {
@@ -250,8 +279,7 @@ impl ControlSession {
             }
             let now = Instant::now();
             if now >= end {
-                self.session_id = Some(fallback());
-                break;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "console did not send a session ID").into());
             }
             self.stream.set_read_timeout(Some((end - now).max(Duration::from_millis(1))))?;
             match self.stream.read(&mut buf) {

@@ -526,19 +526,18 @@ fn session_id_arrives_in_dribbles_and_keepalives_are_answered() {
         assert_eq!(r, openps_rp::ctrl::KEEPALIVE_REPLY);
     });
     let mut cs = open(port, "1.0", &fast()).map_err(|e| e.to_string()).unwrap();
-    let id = cs.wait_for_session_id(Duration::from_secs(3), || "FALLBACK".into()).map_err(|e| e.to_string()).unwrap();
+    let id = cs.wait_for_session_id(Duration::from_secs(3)).map_err(|e| e.to_string()).unwrap();
     assert_eq!(id, "SESSION-XYZ");
     stop.store(true, Ordering::Relaxed);
 }
 
 #[test]
-fn a_silent_control_channel_falls_back_at_the_deadline() {
+fn a_silent_control_channel_fails_at_the_deadline() {
     let (port, stop) = session_console(|_s, _c| std::thread::sleep(Duration::from_secs(2)));
     let mut cs = open(port, "1.0", &fast()).map_err(|e| e.to_string()).unwrap();
     let t0 = Instant::now();
-    let id =
-        cs.wait_for_session_id(Duration::from_millis(400), || "FALLBACK".into()).map_err(|e| e.to_string()).unwrap();
-    assert_eq!(id, "FALLBACK");
+    let err = cs.wait_for_session_id(Duration::from_millis(400)).unwrap_err();
+    assert!(matches!(err, ClientError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
     assert!(t0.elapsed() < Duration::from_millis(1500));
     stop.store(true, Ordering::Relaxed);
 }
@@ -550,7 +549,7 @@ fn a_hostile_frame_length_on_the_control_channel_is_an_error() {
         std::thread::sleep(Duration::from_millis(500));
     });
     let mut cs = open(port, "1.0", &fast()).map_err(|e| e.to_string()).unwrap();
-    let e = cs.wait_for_session_id(Duration::from_secs(2), || "F".into()).expect_err("must fail");
+    let e = cs.wait_for_session_id(Duration::from_secs(2)).expect_err("must fail");
     assert!(matches!(e, ClientError::Frame(FrameError::TooLarge(_))), "{e}");
     stop.store(true, Ordering::Relaxed);
 }
@@ -559,7 +558,7 @@ fn a_hostile_frame_length_on_the_control_channel_is_an_error() {
 fn the_console_closing_the_control_channel_is_reported() {
     let (port, stop) = session_console(|_s, _c| {});
     let mut cs = open(port, "1.0", &fast()).map_err(|e| e.to_string()).unwrap();
-    let e = cs.wait_for_session_id(Duration::from_secs(2), || "F".into()).expect_err("must fail");
+    let e = cs.wait_for_session_id(Duration::from_secs(2)).expect_err("must fail");
     assert!(matches!(e, ClientError::Io(ref i) if i.kind() == io::ErrorKind::UnexpectedEof), "{e}");
     stop.store(true, Ordering::Relaxed);
 }
@@ -577,7 +576,7 @@ fn a_flood_of_keepalives_cannot_extend_the_session_id_wait_past_its_deadline() {
     });
     let mut cs = open(port, "1.0", &fast()).map_err(|e| e.to_string()).unwrap();
     let t0 = Instant::now();
-    let r = cs.wait_for_session_id(Duration::from_millis(500), || "FALLBACK".into());
+    let r = cs.wait_for_session_id(Duration::from_millis(500));
     assert!(t0.elapsed() < Duration::from_secs(2), "took {:?}", t0.elapsed());
     assert!(r.is_ok() || matches!(r, Err(ClientError::Io(_))));
     stop.store(true, Ordering::Relaxed);

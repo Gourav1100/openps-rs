@@ -91,6 +91,47 @@ fn ps5_handshake_completes_with_p521_and_protected_packets() {
 }
 
 #[test]
+fn reordered_stream_info_is_consumed_once_and_a_repeat_is_acked() {
+    use openps_takion::handshake::State;
+
+    let mut h = Handshake::new(cfg(true, 1454));
+    let mut con = Console::new(14);
+    for _ in 0..24 {
+        if *h.state() == State::AwaitBang {
+            break;
+        }
+        let packet = h.poll_transmit(0.0).expect("handshake advances");
+        for reply in con.on_packet(&packet) {
+            h.handle_datagram(0.0, &reply);
+        }
+    }
+    let bang =
+        std::iter::from_fn(|| h.poll_transmit(0.0)).find_map(|packet| con.on_packet(&packet).pop()).expect("Bang");
+    let info = con.stream_info();
+    h.handle_datagram(0.0, &info);
+    assert_eq!(h.state(), &State::AwaitBang);
+    h.handle_datagram(0.0, &bang);
+    assert_eq!(h.state(), &State::AwaitStreamInfoAck);
+    let first: Vec<_> = std::iter::from_fn(|| h.poll_transmit(0.0)).collect();
+    assert_eq!(first.len(), 3);
+    h.handle_datagram(0.1, &info);
+    assert_eq!(h.state(), &State::AwaitStreamInfoAck);
+    let repeated: Vec<_> = std::iter::from_fn(|| h.poll_transmit(0.1)).collect();
+    assert_eq!(repeated.len(), 1, "only the lost ACK is sent again");
+}
+
+#[test]
+fn experimental_allocator_reserves_an_absolute_span_for_each_payload() {
+    use openps_takion::handshake::KeyPosCounter;
+    let mut counter = KeyPosCounter::default();
+    assert_eq!(counter.allocate(), 0);
+    let a = counter.allocate_extended(31);
+    let b = counter.allocate_extended(17);
+    let c = counter.allocate_extended(0);
+    assert_eq!((a, b, c), (16, 63, 96));
+}
+
+#[test]
 fn ps4_skips_the_protocol_request_and_uses_k256() {
     let (h, con) = run(false, 9, 1454, 0);
     assert!(h.is_complete(), "{:?}", h.state());

@@ -7,6 +7,7 @@
 //! Intentionally not here: the UDP socket, Opus/H.264 decoding, rendering, and the license-gate timer (excluded).
 
 use crate::audio::{AudioAssembler, AudioUnits, HapticExtractor, OpusFrame, HAPTIC_UNIT_SIZE_THRESHOLD};
+use crate::microphone::{MicrophoneFrame, MicrophonePackets};
 use crate::padblob::{self, PadOutput};
 use crate::video::{Frame, Outcome, Unit, VideoAssembler};
 use openps_crypto::{Context, KeyPosTracker};
@@ -19,9 +20,7 @@ use openps_packets::{
 use openps_pad::PadFeedback;
 use openps_takion::chunk::{chunk_type, class, Chunk, GMAC_OFFSET, KEY_POS_OFFSET};
 use openps_takion::handshake::{KeyPosCounter, Session, HEARTBEAT_PAYLOAD};
-use openps_takion::proto::{
-    msg_type, ControllerConnectionPayload, CorruptFramePayload, DisconnectPayload, TakionMessage,
-};
+use openps_takion::proto::{msg_type, ControllerConnectionPayload, CorruptFramePayload, TakionMessage};
 use std::collections::VecDeque;
 
 pub const IDR_MIN_INTERVAL_S: f64 = 0.150;
@@ -82,6 +81,14 @@ struct Congestion {
     m1: u32,
 }
 impl Congestion {
+    fn report(&mut self, received: u32, missing: u32, skip_empty: bool, cap_loss: bool) -> Option<u16> {
+        if skip_empty && received == 0 && missing == 0 {
+            return None;
+        }
+        let loss = self.lost(received, missing);
+        Some(if cap_loss { loss.min((received / 20).min(u32::from(u16::MAX)) as u16) } else { loss })
+    }
+
     fn lost(&mut self, received: u32, missed: u32) -> u16 {
         self.n += 1;
         let ratio = match self.n {
@@ -134,6 +141,15 @@ pub struct Stream {
     pad_conn: [Option<Retry>; MAX_PADS],
     congestion: Congestion,
     next_congestion_at: f64,
+    audit: Option<StreamAudit>,
+    verify_inbound: bool,
+    use_v12_haptic_flag: bool,
+    last_datagram_active: bool,
+    extended_ctr_spans: bool,
+    prior_feedback_max: usize,
+    microphone: MicrophonePackets,
+    skip_empty_congestion: bool,
+    cap_congestion_loss: bool,
     /// Last tick time, and when each pad's state packet was last sent (a lost one must not leave a stick stuck).
     clock: f64,
     state_sent_at: [f64; MAX_PADS],
@@ -142,6 +158,48 @@ pub struct Stream {
     /// Sequences of the history packets that were traced when built (only used with `OPENPS_INPUT_TRACE`), so the session can
     /// log what the socket did with exactly those and not with the idle repeats.
     traced_history: VecDeque<u16>,
+}
+
+#[derive(Default)]
+struct StreamAudit {
+    verified_position: Option<u64>,
+    checked: [u64; 3],
+    matched: [u64; 3],
+    previous_feedback: Option<(u32, usize)>,
+    feedback_overlap: u64,
+    audio_candidates: [[u64; 2]; 2],
+}
+
+impl StreamAudit {
+    fn check(&mut self, remote: &Context, packet: &[u8], ty: PacketType, t20: bool) -> Option<u64> {
+        let index = match ty {
+            PacketType::Control => 0,
+            PacketType::Video => 1,
+            PacketType::Audio => 2,
+            _ => return None,
+        };
+        let (tag_at, pos_at) = gmac_key_pos_offsets(ty, t20)?;
+        let tag: [u8; 4] = packet.get(tag_at..tag_at + 4)?.try_into().ok()?;
+        let wire_pos = u32::from_be_bytes(packet.get(pos_at..pos_at + 4)?.try_into().ok()?);
+        let position = if let Some(reference) = self.verified_position {
+            let distance = wire_pos.wrapping_sub(reference as u32) as i32;
+            reference.checked_add_signed(i64::from(distance))?
+        } else {
+            u64::from(wire_pos)
+        };
+        let mut normalized = packet.to_vec();
+        normalized[tag_at..tag_at + 4].fill(0);
+        if ty == PacketType::Control {
+            normalized[pos_at..pos_at + 4].fill(0);
+        }
+        self.checked[index] += 1;
+        if !remote.matches_gmac_candidate(position, &normalized, tag) {
+            return None;
+        }
+        self.matched[index] += 1;
+        self.verified_position = Some(self.verified_position.map_or(position, |high| high.max(position)));
+        Some(position + 16)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +246,7 @@ impl Stream {
     pub fn new(session: Session, cfg: StreamConfig) -> Self {
         let t20 = session.takion_version >= 20;
         let video = VideoAssembler::new(cfg.video_window);
+        let verify_inbound = std::env::var_os("OPENPS_EXPERIMENTAL_VERIFY_INBOUND").is_some();
         Self {
             cfg,
             t20,
@@ -212,6 +271,15 @@ impl Stream {
             pad_conn: [None, None, None, None],
             congestion: Congestion::default(),
             next_congestion_at: 0.0,
+            audit: (verify_inbound || std::env::var_os("OPENPS_TRANSPORT_AUDIT").is_some()).then(StreamAudit::default),
+            verify_inbound,
+            use_v12_haptic_flag: std::env::var_os("OPENPS_EXPERIMENTAL_V12_HAPTIC_FLAG").is_some(),
+            last_datagram_active: false,
+            extended_ctr_spans: std::env::var_os("OPENPS_EXPERIMENTAL_CTR_SPANS").is_some(),
+            prior_feedback_max: 0,
+            microphone: MicrophonePackets::default(),
+            skip_empty_congestion: std::env::var_os("OPENPS_EXPERIMENTAL_SKIP_EMPTY_CONGESTION").is_some(),
+            cap_congestion_loss: std::env::var_os("OPENPS_EXPERIMENTAL_CAP_CONGESTION").is_some(),
             clock: 0.0,
             state_sent_at: [0.0; MAX_PADS],
             started_at: None,
@@ -244,9 +312,10 @@ impl Stream {
 
     /// Control packet with GMAC computed first (gmac/keyPos zero in the AAD) and keyPos written afterwards.
     fn protect_control(&mut self, c: &Chunk) -> Vec<u8> {
-        let kp = self.key_pos.allocate();
+        let position = self.outbound_position(0);
+        let kp = position as u32;
         let mut p = c.encode();
-        let tag = self.local.gmac(kp, &p);
+        let tag = self.local.gmac_at(position, &p);
         p[GMAC_OFFSET..GMAC_OFFSET + 4].copy_from_slice(&tag);
         p[KEY_POS_OFFSET..KEY_POS_OFFSET + 4].copy_from_slice(&kp.to_be_bytes());
         p
@@ -268,21 +337,68 @@ impl Stream {
         self.out.push_back(p);
     }
 
+    pub fn microphone_supported(&self) -> bool {
+        matches!((self.cfg.ps5, self.version), (false, 9) | (true, 12..=14))
+    }
+
+    pub fn reset_microphone_history(&mut self) {
+        self.microphone.reset_history();
+    }
+
+    /// Build one authenticated microphone datagram on the same position allocator as feedback.
+    pub fn microphone_packet(&mut self, frame: MicrophoneFrame) -> Option<Vec<u8>> {
+        if !self.microphone_supported() {
+            return None;
+        }
+        if !self.extended_ctr_spans {
+            if !self.key_pos.begin_extended(self.prior_feedback_max) {
+                return None;
+            }
+            self.extended_ctr_spans = true;
+        }
+        let (mut packet, header) = self.microphone.build(frame, self.cfg.ps5);
+        let position = self.outbound_position(packet.len() - header);
+        self.local.ctr_xor(position + 16, &mut packet[header..]);
+        let (tag, key_pos) = gmac_key_pos_offsets(PacketType::Audio, false).expect("audio header offsets");
+        packet[key_pos..key_pos + 4].copy_from_slice(&(position as u32).to_be_bytes());
+        let gmac = self.local.gmac_at(position, &packet);
+        packet[tag..tag + 4].copy_from_slice(&gmac);
+        Some(packet)
+    }
+
+    fn outbound_position(&mut self, encrypted_bytes: usize) -> u64 {
+        if self.extended_ctr_spans {
+            self.key_pos.allocate_extended(encrypted_bytes)
+        } else {
+            u64::from(self.key_pos.allocate())
+        }
+    }
+
     // ---- inbound ---------------------------------------------------------------------------------------
     pub fn handle_datagram(&mut self, now: f64, data: &[u8]) -> Vec<Event> {
+        self.last_datagram_active = !self.verify_inbound;
+        let Some(&first) = data.first() else { return vec![] };
+        let ty = packet_type(first);
+        let verified_offset = self.audit.as_mut().and_then(|audit| audit.check(&self.remote, data, ty, self.t20));
+        if self.verify_inbound && verified_offset.is_none() {
+            return vec![];
+        }
+        self.last_datagram_active = true;
         if self.started_at.is_none() {
             self.started_at = Some(now);
             self.next_congestion_at = now + CONGESTION_INTERVAL_S;
         }
-        if data.is_empty() {
-            return vec![];
-        }
-        match packet_type(data[0]) {
+        let offset = if self.verify_inbound { verified_offset } else { None };
+        match ty {
             PacketType::Control => self.on_control(now, data),
-            PacketType::Video => self.on_video(now, data),
-            PacketType::Audio => self.on_audio(data),
+            PacketType::Video => self.on_video(now, data, offset),
+            PacketType::Audio => self.on_audio(data, offset),
             _ => vec![],
         }
+    }
+
+    pub fn last_datagram_active(&self) -> bool {
+        self.last_datagram_active
     }
 
     fn on_control(&mut self, _now: f64, data: &[u8]) -> Vec<Event> {
@@ -331,10 +447,10 @@ impl Stream {
         ev
     }
 
-    fn on_video(&mut self, now: f64, data: &[u8]) -> Vec<Event> {
+    fn on_video(&mut self, now: f64, data: &[u8], verified_offset: Option<u64>) -> Vec<Event> {
         let Ok(p) = VideoPacket::parse(data, self.t20) else { return vec![] };
         let mut payload = p.payload.to_vec();
-        let off = self.video_pos.offset(p.key_pos);
+        let off = verified_offset.unwrap_or_else(|| self.video_pos.offset(p.key_pos));
         self.remote.ctr_xor(off, &mut payload);
         let before = self.video.cursor();
         let unit = Unit {
@@ -362,15 +478,35 @@ impl Stream {
         ev
     }
 
-    fn on_audio(&mut self, data: &[u8]) -> Vec<Event> {
+    fn on_audio(&mut self, data: &[u8], verified_offset: Option<u64>) -> Vec<Event> {
         let Ok(p) = AudioPacket::parse(data, self.t20) else { return vec![] };
-        let is_haptic = self.cfg.ps5 && self.cfg.haptics && p.unit_size as usize > HAPTIC_UNIT_SIZE_THRESHOLD;
+        let legacy = p.unit_size as usize > HAPTIC_UNIT_SIZE_THRESHOLD;
+        // Old 19-byte headers put the first encrypted byte at the same offset as the v12 flag.
+        let v12_flag = (self.version == 12 && p.payload_offset == 20).then(|| data[19]);
+        if let (Some(audit), Some(flag)) = (&mut self.audit, v12_flag) {
+            audit.audio_candidates[usize::from(legacy)][usize::from(flag == 2)] += 1;
+        }
+        let flagged = if self.use_v12_haptic_flag {
+            v12_flag.filter(|&flag| flag == 0 || flag == 2).map(|flag| flag == 2)
+        } else {
+            None
+        };
+        let is_haptic = self.cfg.ps5 && flagged.unwrap_or(legacy);
+        if is_haptic && !self.cfg.haptics {
+            return vec![];
+        }
         if !is_haptic && self.cfg.disable_audio {
             self.audio.note_unit_ids(p.frame_id, p.source_units);
             return vec![];
         } // counted for congestion only, never decrypted or decoded
         let mut payload = p.payload.to_vec();
-        let off = if is_haptic { self.haptic_pos.offset(p.key_pos) } else { self.audio_pos.offset(p.key_pos) };
+        let off = verified_offset.unwrap_or_else(|| {
+            if is_haptic {
+                self.haptic_pos.offset(p.key_pos)
+            } else {
+                self.audio_pos.offset(p.key_pos)
+            }
+        });
         self.remote.ctr_xor(off, &mut payload);
         let u = AudioUnits {
             frame_id: p.frame_id,
@@ -405,6 +541,9 @@ impl Stream {
             return;
         }
         self.last_idr_at = now;
+        if self.audit.is_some() {
+            log::info!("Takion audit IDR requested at {now:.3} s");
+        }
         let payload = TakionMessage::of_type(msg_type::IDR_REQUEST).to_chunk_payload();
         let seq = self.send_data(class::GENERAL, payload.clone());
         self.idr = Some(Retry {
@@ -444,8 +583,7 @@ impl Stream {
 
     /// 3x DISCONNECT with the app's reason string.
     pub fn disconnect(&mut self) {
-        let mut m = TakionMessage::of_type(msg_type::DISCONNECT);
-        m.disconnect = Some(DisconnectPayload { reason: Some("Client Disconnecting".into()), extended_info: None });
+        let m = TakionMessage::client_disconnect();
         for _ in 0..3 {
             self.send_message(class::GENERAL, &m);
         }
@@ -491,11 +629,19 @@ impl Stream {
         let ptype = if kind == 6 { PacketType::Feedback } else { PacketType::FeedbackHistory };
         let (gmac_off, kp_off) = gmac_key_pos_offsets(ptype, self.t20).expect("feedback offsets");
         let hdr = if self.t20 { 20 } else { 12 };
-        let kp = self.key_pos.allocate();
+        self.prior_feedback_max = self.prior_feedback_max.max(payload.len());
+        let position = self.outbound_position(payload.len());
+        let kp = position as u32;
+        if let Some(audit) = self.audit.as_mut() {
+            if let Some((previous, bytes)) = audit.previous_feedback {
+                audit.feedback_overlap += u64::from((kp.wrapping_sub(previous) as usize) < bytes);
+            }
+            audit.previous_feedback = Some((kp, payload.len()));
+        }
         let mut p = build_feedback(kind, seq, self.t20, &payload);
-        self.local.ctr_xor(kp as u64 + 16, &mut p[hdr..]); // payload encrypted at keyPos + 16
+        self.local.ctr_xor(position + 16, &mut p[hdr..]); // payload encrypted at keyPos + 16
         p[kp_off..kp_off + 4].copy_from_slice(&kp.to_be_bytes()); // keyPos is part of the GMAC input here
-        let tag = self.local.gmac(kp, &p);
+        let tag = self.local.gmac_at(position, &p);
         p[gmac_off..gmac_off + 4].copy_from_slice(&tag);
         let len = p.len();
         self.out.push_back(p);
@@ -590,9 +736,32 @@ impl Stream {
             self.next_congestion_at = now + CONGESTION_INTERVAL_S;
             let (vr, vm) = self.video.poll_telemetry(now).unwrap_or((0, 0));
             let (ar, am) = self.audio.take_sample();
+            if let Some(audit) = self.audit.as_mut() {
+                log::info!(
+                    "Takion audit {}: checked={:?}, GMAC candidates matched={:?}, feedback overlaps={}, v12 size/flag counts={:?}, sample video={vr}/{vm} audio={ar}/{am}",
+                    self.version, audit.checked, audit.matched, audit.feedback_overlap, audit.audio_candidates,
+                );
+                audit.checked = [0; 3];
+                audit.matched = [0; 3];
+                audit.feedback_overlap = 0;
+                audit.audio_candidates = [[0; 2]; 2];
+            }
             if self.cfg.congestion {
                 let received = vr + ar;
-                let lost = self.congestion.lost(received, vm + am);
+                let Some(lost) =
+                    self.congestion.report(received, vm + am, self.skip_empty_congestion, self.cap_congestion_loss)
+                else {
+                    if self.audit.is_some() {
+                        log::info!("Takion audit congestion: empty interval skipped");
+                    }
+                    return;
+                };
+                if self.audit.is_some() {
+                    log::info!(
+                        "Takion audit congestion: received={received}, missing={}, reported_loss={lost}",
+                        vm + am
+                    );
+                }
                 self.send_congestion(received as u16, lost);
             }
         }
@@ -601,10 +770,76 @@ impl Stream {
     fn send_congestion(&mut self, received: u16, lost: u16) {
         let (gmac_off, kp_off) = gmac_key_pos_offsets(PacketType::Congestion, self.t20).unwrap();
         let mut p = build_congestion(received, lost).to_vec();
-        let kp = self.key_pos.allocate();
-        let tag = self.local.gmac(kp, &p); // keyPos is zero in the GMAC input; payload is not encrypted
+        let position = self.outbound_position(0);
+        let kp = position as u32;
+        let tag = self.local.gmac_at(position, &p); // keyPos is zero in the GMAC input; payload is not encrypted
         p[gmac_off..gmac_off + 4].copy_from_slice(&tag);
         p[kp_off..kp_off + 4].copy_from_slice(&kp.to_be_bytes());
         self.out.push_back(p);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use openps_testkit::stream::{session, StreamConsole};
+
+    #[test]
+    fn congestion_experiments_distinguish_empty_samples_and_limit_only_reported_loss() {
+        let mut baseline = Congestion::default();
+        let mut silence = Congestion::default();
+        let mut cap = Congestion::default();
+        assert_eq!(baseline.report(0, 0, false, false), Some(0));
+        assert_eq!(silence.report(0, 0, true, false), None);
+        assert_eq!(silence.n, 0);
+        assert_eq!(silence.report(100, 30, true, false), Some(0));
+        assert_eq!(cap.report(100, 30, false, true), Some(0));
+        assert_eq!(silence.report(100, 30, true, false), Some(30));
+        assert_eq!(cap.report(100, 30, false, true), Some(5));
+        assert_eq!(cap.report(100, 0, false, true), Some(0));
+    }
+
+    #[test]
+    fn verified_control_and_media_share_the_authenticated_position_across_wrap() {
+        let mut stream = Stream::new(session(12), StreamConfig::default());
+        stream.verify_inbound = true;
+        stream.audit = Some(StreamAudit::default());
+        let mut console = StreamConsole::new();
+        let position = u64::from(u32::MAX) - 15;
+        let (_, mut control) = console.message(&TakionMessage::of_type(msg_type::HEARTBEAT));
+        let tag = console.down.gmac_at(position, &control);
+        control[5..9].copy_from_slice(&tag);
+        control[9..13].copy_from_slice(&(position as u32).to_be_bytes());
+        stream.handle_datagram(0.0, &control);
+        assert!(stream.last_datagram_active());
+        assert!(stream.poll_transmit().is_some());
+
+        console.pos = position + 16;
+        let pcm = [7; 40];
+        let mut audio = console.audio(0, &[&pcm], 1, 0, 40);
+        let tag = console.down.gmac_at(console.pos - 16, &audio);
+        audio[10..14].copy_from_slice(&tag);
+        let mut damaged = audio.clone();
+        damaged[10] ^= 1;
+        assert!(stream.handle_datagram(0.1, &damaged).is_empty());
+        assert!(!stream.last_datagram_active());
+        let events = stream.handle_datagram(0.2, &audio);
+        assert!(stream.last_datagram_active());
+        assert!(matches!(events.as_slice(), [Event::Audio(packets)] if packets[0].data == pcm));
+    }
+
+    #[test]
+    fn the_v12_flag_can_route_large_audio_without_touching_legacy_headers() {
+        let mut stream = Stream::new(session(12), StreamConfig::default());
+        stream.use_v12_haptic_flag = true;
+        let mut console = StreamConsole::new();
+        let mut audio = console.audio(0, &[&[5; 120]], 1, 0, 120);
+        audio.insert(19, 0);
+        assert!(matches!(stream.handle_datagram(0.0, &audio).as_slice(), [Event::Audio(_)]));
+        let mut haptics = console.audio(1, &[&[5; 120]], 1, 0, 120);
+        haptics.insert(19, 2);
+        assert!(matches!(stream.handle_datagram(0.1, &haptics).as_slice(), [Event::Haptic(_)]));
+        let legacy = console.audio(2, &[&[5; 120]], 1, 0, 120);
+        assert!(matches!(stream.handle_datagram(0.2, &legacy).as_slice(), [Event::Haptic(_)]));
     }
 }

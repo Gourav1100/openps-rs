@@ -70,6 +70,14 @@ pub type InputProc = extern "C" fn(
 ) -> OSStatus;
 
 pub type QueueCallback = extern "C" fn(*mut c_void, AudioQueueRef, AudioQueueBufferRef);
+pub type InputQueueCallback = extern "C" fn(
+    *mut c_void,
+    AudioQueueRef,
+    AudioQueueBufferRef,
+    *const c_void,
+    u32,
+    *const AudioStreamPacketDescription,
+);
 
 extern "C" {
     pub fn AudioConverterNew(
@@ -91,6 +99,15 @@ extern "C" {
     pub fn AudioQueueNewOutput(
         format: *const AudioStreamBasicDescription,
         cb: QueueCallback,
+        user: *mut c_void,
+        run_loop: *const c_void,
+        mode: *const c_void,
+        flags: u32,
+        out: *mut AudioQueueRef,
+    ) -> OSStatus;
+    pub fn AudioQueueNewInput(
+        format: *const AudioStreamBasicDescription,
+        callback: InputQueueCallback,
         user: *mut c_void,
         run_loop: *const c_void,
         mode: *const c_void,

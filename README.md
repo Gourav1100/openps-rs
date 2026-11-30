@@ -95,11 +95,20 @@ release-profile, ad-hoc-signed macOS installer in `artifacts/macos/`. The DMG ex
 credential overrides. Linux and Windows outputs remain in `artifacts/linux/`
 and `artifacts/windows/`. If Docker is unavailable and Colima is installed, the
 script starts its `openps-build` profile and uses that context for this build.
+On macOS, `windows` and `all` also select this profile when the default Colima VM
+has 2 GiB of memory or less. Compiling the Windows bindings can exhaust that VM
+even with a single Cargo job. Set `DOCKER_CONTEXT` or `DOCKER_HOST` to select
+your own builder explicitly.
 It leaves Colima running afterwards; stop it with `colima stop openps-build`.
 It does not override an explicitly selected `DOCKER_HOST` or unrelated
 `DOCKER_CONTEXT`, change the active Docker context, or install dependencies.
 The script stops on a failed build. It accepts a
 single platform argument (for example `./build-all.sh macos` for just the DMG).
+After each successful build, the Docker build services and `build-all.sh macos`
+clear the compiled intermediates after exporting the executable or DMG. The
+macOS packaging build uses a separate Cargo target directory. Docker keeps
+downloaded crates and the Microsoft SDK. The next application build compiles
+again.
 On Linux or in WSL, use `linux` or `windows`; `all` fails explicitly because
 macOS cannot be built in a Linux container. Both Compose plugin and standalone
 `docker-compose` installations are supported.
@@ -141,7 +150,7 @@ the WebKitGTK 4.1/GTK 3 runtime libraries. To build x86-64 Linux on an ARM host,
 emulation and is slower. Use a separate Compose project (`-p openps-amd64`) to keep
 its architecture-specific caches separate.
 
-Named volumes cache build products and the Windows SDK; source is image-layer
+Named volumes hold Cargo downloads, build intermediates, and the Windows SDK. Source is image-layer
 cached. Do not run services sharing a build cache concurrently. `docker compose
 down --volumes` removes these caches, not exported artifacts. Homebrew users can
 use `docker-compose` in place of `docker compose` if the plugin is not configured.

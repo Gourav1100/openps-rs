@@ -26,6 +26,7 @@ services:
       - |
         runuser -u builder -- cargo build --locked -p openps-app --features tauri/custom-protocol,psn-live
         cp /build/target/debug/openps-app /artifacts/openps-app
+        rm -rf -- /build/target
 
   windows-build:
     build:
@@ -43,6 +44,7 @@ services:
         runuser -u builder -- cargo xwin check --locked --target x86_64-pc-windows-msvc --workspace --tests
         runuser -u builder -- cargo xwin build --locked --target x86_64-pc-windows-msvc -p openps-app --features tauri/custom-protocol,psn-live
         cp /build/target/x86_64-pc-windows-msvc/debug/openps-app.exe /artifacts/openps-app.exe
+        rm -rf -- /build/target
 
 volumes:
   linux-build:

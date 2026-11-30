@@ -56,9 +56,13 @@ pub struct Pipeline {
     decoder: Option<Decoder>,
     codec: Option<Codec>,
     last_request: Option<Instant>,
+    request_interval: Duration,
     last_id: Option<u16>,
     output: OutputFormat,
     failures: FailureStreak,
+    switch_profiles: bool,
+    profiles: Vec<Option<Vec<u8>>>,
+    active_profile: Option<u8>,
     pub counters: Counters,
 }
 
@@ -74,9 +78,17 @@ impl Pipeline {
             decoder: None,
             codec: None,
             last_request: None,
+            request_interval: if std::env::var_os("OPENPS_EXPERIMENTAL_FAST_IDR").is_some() {
+                Duration::from_millis(200)
+            } else {
+                KEYFRAME_REQUEST_INTERVAL
+            },
             last_id: None,
             output: OutputFormat::Native,
             failures: FailureStreak::default(),
+            switch_profiles: std::env::var_os("OPENPS_EXPERIMENTAL_ADAPTIVE_PROFILE").is_some(),
+            profiles: vec![],
+            active_profile: None,
             counters: Counters::default(),
         }
     }
@@ -86,6 +98,11 @@ impl Pipeline {
         self.output = output;
     }
 
+    /// Use the advertised profile list in index order for a controlled console trial.
+    pub fn set_profile_switching(&mut self, enabled: bool) {
+        self.switch_profiles = enabled;
+    }
+
     pub fn codec(&self) -> Option<Codec> {
         self.codec
     }
@@ -93,15 +110,40 @@ impl Pipeline {
     /// Configure from the console's stream info. The first resolution entry carrying a header is used (the console
     /// lists the adaptive-quality variants with identical codec). Returns the codec found.
     pub fn configure(&mut self, info: &StreamInfoPayload) -> Result<Codec, Error> {
-        let header = info
+        if std::env::var_os("OPENPS_TRANSPORT_AUDIT").is_some() {
+            for (slot, profile) in info.resolution.iter().enumerate() {
+                log::info!(
+                    "Takion audit profile: slot={slot}, size={:?}x{:?}, header_bytes={}",
+                    profile.width,
+                    profile.height,
+                    profile.video_header.as_ref().map_or(0, Vec::len)
+                );
+            }
+        }
+        let (index, header) = info
             .resolution
             .iter()
-            .find_map(|r| r.video_header.as_deref().filter(|h| !h.is_empty()))
+            .enumerate()
+            .find_map(|(index, r)| r.video_header.as_deref().filter(|h| !h.is_empty()).map(|h| (index, h)))
             .ok_or(Error::ParameterSets(-1))?;
-        self.configure_header(header)
+        let codec = self.replace_decoder(header)?;
+        self.profiles = if self.switch_profiles {
+            info.resolution.iter().take(8).map(|r| r.video_header.clone()).collect()
+        } else {
+            vec![]
+        };
+        self.active_profile = u8::try_from(index).ok();
+        Ok(codec)
     }
 
     pub fn configure_header(&mut self, header: &[u8]) -> Result<Codec, Error> {
+        let codec = self.replace_decoder(header)?;
+        self.profiles.clear();
+        self.active_profile = None;
+        Ok(codec)
+    }
+
+    fn replace_decoder(&mut self, header: &[u8]) -> Result<Codec, Error> {
         let codec = nal::detect_codec(header).ok_or(Error::ParameterSets(-2))?;
         let params = ParameterSets::from_annex_b(codec, header);
         self.decoder = Some(Decoder::new_with(codec, params, self.output)?);
@@ -111,6 +153,18 @@ impl Pipeline {
     }
 
     pub fn push(&mut self, unit: &AccessUnit) -> Push {
+        if !self.profiles.is_empty() && self.active_profile != Some(unit.adaptive_index) {
+            // Delta pictures for a new profile cannot use the current profile's reference pictures.
+            let header = self.profiles.get(usize::from(unit.adaptive_index)).and_then(|entry| entry.clone());
+            let header = header
+                .filter(|bytes| nal::detect_codec(bytes).is_some_and(|codec| nal::analyse(codec, &unit.data).keyframe));
+            if header.as_deref().is_none_or(|header| self.replace_decoder(header).is_err()) {
+                self.counters.dropped += 1;
+                return Push { pictures: vec![], request_keyframe: self.keyframe_due() };
+            }
+            self.active_profile = Some(unit.adaptive_index);
+            self.failures.ok();
+        }
         let Some(dec) = self.decoder.as_mut() else {
             self.counters.dropped += 1;
             return Push::default();
@@ -163,7 +217,7 @@ impl Pipeline {
 
     fn keyframe_due(&mut self) -> bool {
         let now = Instant::now();
-        if self.last_request.is_some_and(|t| now.duration_since(t) < KEYFRAME_REQUEST_INTERVAL) {
+        if self.last_request.is_some_and(|t| now.duration_since(t) < self.request_interval) {
             return false;
         }
         self.last_request = Some(now);

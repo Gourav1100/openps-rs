@@ -450,7 +450,7 @@ fn stream_option_validation_never_panics_and_is_exact_at_the_boundaries() {
     ] {
         assert_eq!(
             StreamOptions { bitrate: b, ..ok.clone() }.validate().is_ok(),
-            matches!(b, -1 | 15000 | 30000 | 50000 | 100000),
+            b == -1 || (2_000..=100_000).contains(&b),
             "{b}"
         );
     }
@@ -486,16 +486,26 @@ fn set_settings_rejects_garbage_without_touching_the_stored_value() {
 }
 
 #[test]
-fn retired_bitrates_are_migrated_before_saved_settings_are_validated() {
+fn legacy_presets_migrate_and_custom_bitrates_survive_loading() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("state.json");
-    for bitrate in [2000, 6000, 10000] {
-        let options = StreamOptions { bitrate, settings_version: 5, volume: 35, ..Default::default() };
+    let current = openps_core::types::SETTINGS_VERSION;
+    for (bitrate, settings_version, expected) in [
+        (2_000, 5, 15_000),
+        (6_000, 5, 15_000),
+        (10_000, 5, 15_000),
+        (30_500, 5, 30_500),
+        (2_000, current, 2_000),
+        (6_000, current, 6_000),
+        (10_000, current, 10_000),
+    ] {
+        let options = StreamOptions { bitrate, settings_version, volume: 35, ..Default::default() };
         std::fs::write(&p, serde_json::json!({ "settings": options }).to_string()).unwrap();
         let store = ConsoleStore::open(&p).unwrap();
-        let saved = store.settings().expect("retiring a bitrate must not discard all preferences");
-        assert_eq!(saved.bitrate, 15000);
+        let saved = store.settings().expect("bitrate migration keeps the saved preferences");
+        assert_eq!(saved.bitrate, expected, "rate {bitrate}, settings version {settings_version}");
         assert_eq!(saved.volume, 35);
+        assert_eq!(saved.settings_version, current);
     }
 }
 
@@ -654,6 +664,7 @@ fn scan_updates_known_addresses_cleans_names_and_reports_once() {
             host_id: "aa:bb:cc:dd:ee:01".into(),
             host_name: "Den\u{202e}\u{0}\n".repeat(40),
             status: Status::Standby,
+            system_version: None,
             addr: "10.1.2.3".parse().unwrap(),
         },
         Console {
@@ -661,6 +672,7 @@ fn scan_updates_known_addresses_cleans_names_and_reports_once() {
             host_id: "112233445566".into(),
             host_name: "Other".into(),
             status: Status::Other(9),
+            system_version: None,
             addr: "10.1.2.4".parse().unwrap(),
         },
     ];
