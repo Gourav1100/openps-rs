@@ -17,6 +17,8 @@ function fixture(t) {
   script("bin/uname", 'echo "${TEST_OS:-Darwin}"');
   script("bin/docker", `
 if [ "$*" = "compose version" ]; then exit "\${TEST_NO_PLUGIN:-0}"; fi
+if [ "$*" = "context show" ]; then echo "\${DOCKER_CONTEXT:-\${TEST_CONTEXT:-default}}"; exit 0; fi
+if [ "$1 \${2:-}" = "info --format" ]; then echo "\${TEST_MEMORY:-0}"; exit 0; fi
 if [ "$*" = "info" ]; then
   if [ "\${TEST_DOCKER_DOWN:-0}" = 1 ] && [ ! -f "$TEST_STARTED" ]; then exit 1; fi
   if [ "\${TEST_DOCKER_STAYS_DOWN:-0}" = 1 ]; then exit 1; fi
@@ -63,6 +65,34 @@ shellTest("starts Colima and uses its Docker context when Docker is unavailable 
     `colima start openps-build --activate=false --cpu 4 --memory 8 --disk 40 --mount ${f.dir}:w`,
     "context=colima-openps-build docker-compose run --build --rm linux-build",
   ]);
+});
+
+shellTest("only implicit small Colima Windows builds use the build profile", t => {
+  const f = fixture(t);
+  copyFileSync(join(root, "build-all.sh"), join(f.dir, "build-all.sh"));
+  f.script("bin/colima", `if [ "$1" = list ]; then echo '{"name":"openps-build"}'; else echo "colima $*" >> "$TEST_LOG"; fi`);
+  f.script("bin/docker-compose", 'echo "${DOCKER_CONTEXT:-current} $*" >> "$TEST_LOG"');
+  for (const [target, overrides, switchProfile] of [
+    ["windows", {}, true],
+    ["all", {}, true],
+    ["linux", {}, false],
+    ["windows", { TEST_MEMORY: "8308355072" }, false],
+    ["windows", { DOCKER_CONTEXT: "colima" }, false],
+    ["windows", { DOCKER_HOST: "tcp://builder:2376" }, false],
+    ["windows", { TEST_CONTEXT: "other" }, false],
+  ]) {
+    writeFileSync(f.env.TEST_LOG, "");
+    const env = { ...f.env, TEST_NO_PLUGIN: "1", TEST_CONTEXT: "colima", TEST_MEMORY: "2054832128", ...overrides };
+    const result = spawnSync("bash", [join(f.dir, "build-all.sh"), target], { env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const context = switchProfile ? "colima-openps-build" : overrides.DOCKER_CONTEXT || "current";
+    const platforms = target === "all" ? ["linux", "windows"] : [target];
+    assert.deepEqual(f.calls(), [
+      ...(switchProfile ? ["colima start openps-build --activate=false"] : []),
+      ...platforms.map(platform => `${context} run --build --rm ${platform}-build`),
+      ...(target === "all" ? ["macos"] : []),
+    ]);
+  }
 });
 
 shellTest("does not override an explicitly selected Docker context when it is unavailable", t => {

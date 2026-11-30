@@ -95,6 +95,10 @@ release-profile, ad-hoc-signed macOS installer in `artifacts/macos/`. The DMG ex
 credential overrides. Linux and Windows outputs remain in `artifacts/linux/`
 and `artifacts/windows/`. If Docker is unavailable and Colima is installed, the
 script starts its `openps-build` profile and uses that context for this build.
+On macOS, `windows` and `all` also select this profile when the default Colima VM
+has 2 GiB of memory or less. Compiling the Windows bindings can exhaust that VM
+even with a single Cargo job. Set `DOCKER_CONTEXT` or `DOCKER_HOST` to select
+your own builder explicitly.
 It leaves Colima running afterwards; stop it with `colima stop openps-build`.
 It does not override an explicitly selected `DOCKER_HOST` or unrelated
 `DOCKER_CONTEXT`, change the active Docker context, or install dependencies.

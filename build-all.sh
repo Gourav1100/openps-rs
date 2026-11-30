@@ -6,7 +6,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 usage() {
   echo "Usage: ./build-all.sh [all|linux|windows|macos]"
   echo "Default: all. macOS packaging requires a Mac with Rust and Xcode Command Line Tools."
-  echo "Docker builds use the current context; on macOS, Colima starts if Docker is unavailable."
+  echo "On macOS, the Windows build uses the OpenPS profile if the default Colima VM has 2 GiB or less."
+  echo "Explicit Docker contexts and hosts take precedence."
   echo "Outputs: artifacts/linux/, artifacts/windows/, artifacts/macos/"
 }
 
@@ -34,23 +35,36 @@ if [[ "$target" != macos ]]; then
     echo "Docker with Compose is required. Install Docker Desktop or Docker Engine and Compose." >&2
     exit 1
   fi
-  if ! docker info >/dev/null 2>&1; then
-    if [[ $(uname -s) == Darwin && -z ${DOCKER_HOST:-} &&
-          ( -z ${DOCKER_CONTEXT:-} || ${DOCKER_CONTEXT:-} == colima-openps-build ) ]] &&
-          command -v colima >/dev/null; then
-      echo "Docker is unavailable; starting Colima's openps-build profile."
-      profiles=$(colima list --json)
-      if grep -Eq '"name"[[:space:]]*:[[:space:]]*"openps-build"' <<< "$profiles"; then
-        colima start openps-build --activate=false
-      else
-        colima start openps-build --activate=false --cpu 4 --memory 8 --disk 40 --mount "$PWD:w"
+  docker_available=false
+  if docker info >/dev/null 2>&1; then docker_available=true; fi
+  use_build_profile=false
+  if [[ $(uname -s) == Darwin && -z ${DOCKER_HOST:-} ]] && command -v colima >/dev/null; then
+    context=$(docker context show 2>/dev/null || true)
+    if [[ $docker_available == false ]]; then
+      case "${DOCKER_CONTEXT:-$context}" in
+        colima-openps-build) use_build_profile=true ;;
+        ""|default|colima) [[ -n ${DOCKER_CONTEXT:-} ]] || use_build_profile=true ;;
+      esac
+    elif [[ $target != linux && -z ${DOCKER_CONTEXT:-} && $context == colima ]]; then
+      memory=$(docker info --format '{{.MemTotal}}')
+      if [[ $memory =~ ^[0-9]+$ ]] && (( memory > 0 && memory <= 2147483648 )); then
+        use_build_profile=true
       fi
-      export DOCKER_CONTEXT=colima-openps-build
     fi
-    if ! docker info >/dev/null; then
-      echo "Docker is unavailable; start your Docker engine and retry." >&2
-      exit 1
+  fi
+  if [[ $use_build_profile == true ]]; then
+    echo "Using Colima's openps-build profile for this build."
+    profiles=$(colima list --json)
+    if grep -Eq '"name"[[:space:]]*:[[:space:]]*"openps-build"' <<< "$profiles"; then
+      colima start openps-build --activate=false
+    else
+      colima start openps-build --activate=false --cpu 4 --memory 8 --disk 40 --mount "$PWD:w"
     fi
+    export DOCKER_CONTEXT=colima-openps-build
+  fi
+  if [[ $docker_available == false || $use_build_profile == true ]] && ! docker info >/dev/null; then
+    echo "Docker is unavailable; start your Docker engine and retry." >&2
+    exit 1
   fi
 fi
 
