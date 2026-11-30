@@ -21,7 +21,10 @@ ENV XWIN_CACHE_DIR=/build/xwin
 
 FROM tools AS linux
 COPY --chown=builder:builder . .
-ENV CARGO_HOME=/build/cargo
+# Keep the GTK/WebKit debug build and final link within small Docker VMs.
+ENV CARGO_HOME=/build/cargo \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_BUILD_JOBS=1
 USER builder
 RUN mkdir -p target/tmp
 
