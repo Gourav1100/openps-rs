@@ -28,6 +28,7 @@ echo "docker $*" >> "$TEST_LOG"
 exit "\${TEST_BUILD_STATUS:-0}"`);
   script("bin/docker-compose", 'echo "docker-compose $*" >> "$TEST_LOG"');
   script("scripts/make-dmg.sh", 'echo "macos" >> "$TEST_LOG"');
+  script("bin/cargo", 'echo "cargo $*" >> "$TEST_LOG"');
   const env = {
     ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`,
     TEST_LOG: join(dir, "calls"), TEST_STARTED: join(dir, "started"),
@@ -49,6 +50,7 @@ shellTest("combined build runs all platforms from outside the project directory"
     "docker compose run --build --rm linux-build",
     "docker compose run --build --rm windows-build",
     "macos",
+    `cargo clean --target-dir ${f.dir}/target/macos-package`,
   ]);
 });
 
@@ -90,7 +92,7 @@ shellTest("only implicit small Colima Windows builds use the build profile", t =
     assert.deepEqual(f.calls(), [
       ...(switchProfile ? ["colima start openps-build --activate=false"] : []),
       ...platforms.map(platform => `${context} run --build --rm ${platform}-build`),
-      ...(target === "all" ? ["macos"] : []),
+      ...(target === "all" ? ["macos", `cargo clean --target-dir ${f.dir}/target/macos-package`] : []),
     ]);
   }
 });
@@ -148,6 +150,21 @@ shellTest("a failed Docker build stops the combined build with a failing exit st
   const result = spawnSync("bash", [join(f.dir, "build-all.sh")], { env: f.env, encoding: "utf8" });
   assert.equal(result.status, 7);
   assert.deepEqual(f.calls(), ["docker compose run --build --rm linux-build"]);
+});
+
+shellTest("macOS packaging cleans its Cargo target after success and retains it after failure", t => {
+  const f = fixture(t);
+  copyFileSync(join(root, "build-all.sh"), join(f.dir, "build-all.sh"));
+  const target = join(f.dir, "target", "macos-package");
+  f.script("scripts/make-dmg.sh", 'echo "package $CARGO_TARGET_DIR" >> "$TEST_LOG"; exit "${TEST_DMG_STATUS:-0}"');
+  const run = env => spawnSync("bash", [join(f.dir, "build-all.sh"), "macos"], { env, encoding: "utf8" });
+  const failed = run({ ...f.env, TEST_DMG_STATUS: "7" });
+  assert.equal(failed.status, 7, failed.stderr);
+  assert.deepEqual(f.calls(), [`package ${target}`]);
+  writeFileSync(f.env.TEST_LOG, "");
+  const success = run(f.env);
+  assert.equal(success.status, 0, success.stderr);
+  assert.deepEqual(f.calls(), [`package ${target}`, `cargo clean --target-dir ${target}`]);
 });
 
 shellTest("all platforms fail explicitly on non-Mac hosts before starting any builds", t => {

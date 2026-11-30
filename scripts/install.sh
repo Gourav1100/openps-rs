@@ -56,7 +56,7 @@ if [[ -d $app/Contents/MacOS/openps-data ]]; then   # an upgrade must not delete
 fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/openps-app "$app/Contents/MacOS/openps-app"
+cp "${CARGO_TARGET_DIR:-target}/release/openps-app" "$app/Contents/MacOS/openps-app"
 cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
 cp src-tauri/resources/opus-notices.txt "$app/Contents/Resources/opus-notices.txt"
 # the scene model (key maps that follow what the picture shows); without it the switch says it is not installed

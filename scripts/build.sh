@@ -36,7 +36,7 @@ fi
 
 echo "==> build ($profile, features: ${(j:,:)features})"
 cargo build -p openps-app "${flags[@]}" --features "${(j:,:)features}"
-bin=target/$profile/openps-app
+bin="${CARGO_TARGET_DIR:-target}/$profile/openps-app"
 echo "built: $bin"
 
 if (( app )); then

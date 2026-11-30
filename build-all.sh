@@ -75,7 +75,9 @@ if [[ "$target" == all || "$target" == windows ]]; then
   "${compose[@]}" run --build --rm windows-build
 fi
 if [[ "$target" == all || "$target" == macos ]]; then
-  ./scripts/make-dmg.sh
+  macos_target="$PWD/target/macos-package"
+  CARGO_TARGET_DIR="$macos_target" ./scripts/make-dmg.sh
+  cargo clean --target-dir "$macos_target"
 fi
 
 echo "Build complete. Outputs: $PWD/artifacts/"
