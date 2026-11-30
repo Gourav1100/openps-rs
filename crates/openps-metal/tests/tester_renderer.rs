@@ -129,6 +129,8 @@ fn a_settings_storm_while_streaming_neither_deadlocks_nor_errors() {
                 saturation: (n % 250) as f32 / 100.0,
                 immersion: n.is_multiple_of(5), // the setting is flipped live while frames render
                 gen_factor: 0.0,
+                gpu_frames: if n.is_multiple_of(2) { 1 } else { 2 },
+                allow_tearing: false,
             });
             n += 1;
         }

@@ -8,6 +8,16 @@ const R: Input = Input::Mouse(MouseInput::MOUSE_RIGHT);
 const CMD: Input = Input::Key(Key::LEFT_COMMAND);
 const TAB: Input = Input::Key(Key::TAB);
 
+#[test]
+fn capture_time_survives_mapping_even_when_mouse_values_need_sanitising() {
+    let at = std::time::Instant::now();
+    let mut snapshot = InputSnapshot::new([Input::Key(Key::SPACE)], f64::NAN, 0.0);
+    snapshot.captured_at = Some(at);
+    let state = mapper().map(&snapshot, 0.0);
+    assert!(state.buttons.contains(&Button::CROSS));
+    assert_eq!(state.captured_at, Some(at));
+}
+
 fn k(key: Key) -> Input {
     Input::Key(key)
 }

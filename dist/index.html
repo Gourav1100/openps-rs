@@ -1624,15 +1624,27 @@
               </p>
             </div>
             <fieldset class="field">
-              <legend>Frame Gen Latency</legend>
+              <legend>Presentation policy</legend>
               <div
                 class="seg"
                 role="radiogroup"
-                aria-label="Frame Gen Latency: how extra frames are made"
+                aria-label="Presentation policy: responsiveness or smoothness"
                 data-setting="frame_mode"
               ></div>
               <p class="hint" id="mode-hint"></p>
             </fieldset>
+            <fieldset class="field" id="gpu-queue-field">
+              <legend>GPU submissions in flight</legend>
+              <div class="seg" role="radiogroup" aria-label="GPU submissions in flight" data-setting="gpu_frames"></div>
+              <p class="hint">One reduces queued work; two allows CPU/GPU overlap and may miss fewer refreshes. Compare the latency and missed-deadline metrics.</p>
+            </fieldset>
+            <div class="field toggle-row" id="tearing-field">
+              <div>
+                <label id="tearing-label" for="tearing-switch">Allow tearing (experimental)</label>
+                <p class="hint" id="tearing-hint">Off uses display-synchronized presentation. On uses the fallback scheduler without display synchronization; it may reduce delay but can tear.</p>
+              </div>
+              <button id="tearing-switch" class="switch" aria-describedby="tearing-hint" type="button" role="switch" aria-checked="false" aria-labelledby="tearing-label"><span class="knob"></span></button>
+            </div>
             <fieldset class="field">
               <legend>Frame interpolator</legend>
               <div
@@ -1646,7 +1658,7 @@
             <div class="field toggle-row">
               <div>
                 <label id="cam-label" for="cam-switch"
-                  >Camera latency compensation</label
+                  >Camera latency compensation (experimental)</label
                 >
                 <p class="hint" id="cam-hint">
                   Turns the picture right away when you move the mouse, before

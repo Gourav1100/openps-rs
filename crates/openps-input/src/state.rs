@@ -1,6 +1,7 @@
 //! Platform-neutral controller state: what the mapper outputs.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 macro_rules! names {
     ($ty:ident: $($n:ident),* $(,)?) => {
@@ -54,7 +55,7 @@ pub fn parse_control(name: &str) -> Result<Control, String> {
 }
 
 /// Sticks in [-1, 1] (y positive = down, like HID), triggers in [0, 1], touch in [0, 1]^2.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ControllerState {
     pub buttons: BTreeSet<Button>,
     pub left_x: f64,
@@ -66,6 +67,23 @@ pub struct ControllerState {
     pub touch: Option<(f64, f64)>,
     /// The second finger on the touchpad (a physical pad only; the keyboard mapper never uses it).
     pub touch2: Option<(f64, f64)>,
+    /// Client capture time, carried to the socket for latency telemetry; never encoded on the wire.
+    /// Not part of controller-value equality. `None` means the source did not provide capture timing.
+    pub captured_at: Option<Instant>,
+}
+
+impl PartialEq for ControllerState {
+    fn eq(&self, other: &Self) -> bool {
+        self.buttons == other.buttons
+            && self.left_x == other.left_x
+            && self.left_y == other.left_y
+            && self.right_x == other.right_x
+            && self.right_y == other.right_y
+            && self.l2 == other.l2
+            && self.r2 == other.r2
+            && self.touch == other.touch
+            && self.touch2 == other.touch2
+    }
 }
 
 impl ControllerState {
@@ -82,6 +100,25 @@ impl ControllerState {
             r2: c(self.r2, 0.0, 1.0),
             touch: self.touch.map(|(x, y)| (c(x, 0.0, 1.0), c(y, 0.0, 1.0))),
             touch2: self.touch2.map(|(x, y)| (c(x, 0.0, 1.0), c(y, 0.0, 1.0))),
+            captured_at: self.captured_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_metadata_survives_clamping_but_does_not_change_controller_equality() {
+        let mut a = ControllerState { left_x: 2.0, captured_at: Some(Instant::now()), ..Default::default() };
+        let mut b = a.clone();
+        b.captured_at = None;
+        assert_eq!(a, b);
+        let c = a.clamped();
+        assert_eq!(c.captured_at, a.captured_at);
+        assert_eq!(c.left_x, 1.0);
+        a.buttons.insert(Button::CROSS);
+        assert_ne!(a, b);
     }
 }

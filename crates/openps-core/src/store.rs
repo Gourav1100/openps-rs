@@ -235,6 +235,7 @@ fn sanitise(data: &mut Persisted) -> usize {
     }
     kept.reverse();
     data.consoles = kept;
+    data.settings = data.settings.take().map(StreamOptions::migrated);
     if data.settings.as_ref().is_some_and(|s| s.validate().is_err()) {
         data.settings = None;
     }

@@ -576,6 +576,8 @@ fn settings_are_validated_persisted_and_survive_restart() {
         rcas_on: true,
         saturation_on: false,
         frame_mode: "smooth".into(),
+        gpu_frames: 1,
+        allow_tearing: true,
         camera_comp: true,
         engine: "fsr".into(),
         interpolator: "dynamic".into(),
@@ -804,9 +806,9 @@ fn text_from_the_network_is_cleaned_and_bounded_before_it_is_stored_or_shown() {
     assert!(found[0].name.chars().count() <= 64 && !found[0].name.chars().any(char::is_control), "{:?}", found[0].name);
 }
 
-// ---- Auto bitrate: ask for what the link carries, retry once with the default if that fails before connecting ---------------------
+// ---- Auto bitrate: ask for what the link carries; a failure is reported, never retried at a lower bitrate --------------------------
 #[test]
-fn a_failed_attempt_with_a_large_auto_request_is_retried_once_with_the_default() {
+fn a_failed_attempt_with_a_large_auto_request_is_reported_not_retried() {
     let r = rig();
     let rec = paired(&r);
     let asked = Arc::new(Mutex::new(vec![]));
@@ -815,30 +817,12 @@ fn a_failed_attempt_with_a_large_auto_request_is_retried_once_with_the_default()
         a2.lock().unwrap().push(host.to_string());
         Some(800_000)
     });
-    r.fake.serve.store(true, Ordering::Relaxed);
-    *r.fake.frames_to_send.lock().unwrap() = 1;
-    *r.fake.control_error.lock().unwrap() = Some(ClientError::Http("first attempt refused".into())); // only the first call fails
+    *r.fake.control_error.lock().unwrap() = Some(ClientError::Http("first attempt refused".into()));
     r.core.connect(&rec.id, StreamOptions { bitrate: -1, ..Default::default() }).unwrap();
-    assert!(
-        wait_state(&r, Duration::from_secs(15), |s| matches!(s, SessionState::Connected { .. })),
-        "{:?}",
-        r.events.states()
-    );
-    assert_eq!(r.fake.control_calls.load(Ordering::Relaxed), 2, "one retry");
-    assert_eq!(
-        *asked.lock().unwrap(),
-        vec!["10.0.0.9".to_string()],
-        "the link was looked at once, for the console's address"
-    );
-    assert!(
-        !r.events.states().iter().any(|s| matches!(s, SessionState::Failed { .. })),
-        "the user must not see the first failure: {:?}",
-        r.events.states()
-    );
-    r.core.disconnect().unwrap();
-    assert!(r.core.wait_idle(Duration::from_secs(10)));
-    r.fake.stop.store(true, Ordering::Relaxed);
-    r.core.shutdown();
+    assert!(r.core.wait_idle(Duration::from_secs(5)));
+    assert_eq!(r.fake.control_calls.load(Ordering::Relaxed), 1, "no retry");
+    assert_eq!(*asked.lock().unwrap(), vec!["10.0.0.9".to_string()], "the link was looked at for the console's address");
+    assert!(matches!(r.core.session_state(), SessionState::Failed { .. }));
 }
 
 #[test]
@@ -861,7 +845,7 @@ fn no_retry_when_auto_asked_for_nothing_special_or_the_bitrate_was_chosen() {
         Some(800_000)
     });
     *r.fake.control_error.lock().unwrap() = Some(ClientError::Http("down".into()));
-    r.core.connect(&rec.id, StreamOptions { bitrate: 6000, ..Default::default() }).unwrap();
+    r.core.connect(&rec.id, StreamOptions { bitrate: 15000, ..Default::default() }).unwrap();
     assert!(r.core.wait_idle(Duration::from_secs(5)));
     assert_eq!(r.fake.control_calls.load(Ordering::Relaxed), 1);
     assert!(!probed.load(Ordering::Relaxed), "an explicit bitrate does not even look at the link");

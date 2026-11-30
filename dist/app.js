@@ -1509,10 +1509,12 @@ function drawSettings() {
   drawTuning();
   const hevcOk = S.info.hevc;
   buildSeg(document.querySelector('[data-setting="height"]'), [[360, "360p"], [540, "540p"], [720, "720p"], [1080, "1080p"]], s.height, (v) => save({ height: v }));
-  buildSeg(document.querySelector('[data-setting="bitrate"]'), [[-1, "Auto"], [2000, "2 Mbit/s"], [6000, "6 Mbit/s"], [10000, "10 Mbit/s"], [15000, "15 Mbit/s"]], s.bitrate, (v) => save({ bitrate: v }));
+  buildSeg(document.querySelector('[data-setting="bitrate"]'), [[-1, "Auto"], [15000, "15 Mbit/s"], [30000, "30 Mbit/s"], [50000, "50 Mbit/s"], [100000, "100 Mbit/s"]], s.bitrate, (v) => save({ bitrate: v }));
   $("bitrate-hint").textContent = s.bitrate === -1
-    ? "Auto asks for as much as your connection can carry, up to 100 Mbit/s (the most the original app allows) on a fast wired or Wi-Fi network; a console behind a router gets a normal request. The console decides what it really sends. If it refuses the request or ends the stream right after it starts, OpenPS connects again with a normal value."
-    : `Fixed: the console is asked for ${s.bitrate / 1000} Mbit/s.`;
+    ? "Auto asks for as much as your connection can carry, up to 100 Mbit/s (the most the original app allows) on a fast wired or Wi-Fi network; a console behind a router gets a normal request. The console decides what it really sends."
+    : s.bitrate > 15000
+      ? `Fixed: the console is asked for at most ${s.bitrate / 1000} Mbit/s and decides what it really sends. High requests need a fast wired network; if the stream ends right after it starts, pick a lower value.`
+      : `Fixed: the console is asked for at most ${s.bitrate / 1000} Mbit/s and decides what it really sends.`;
   // Settings this device can never use are hidden rather than shown disabled.
   const codecBox = document.querySelector('[data-setting="codec"]');
   codecBox.hidden = !hevcOk;
@@ -1526,7 +1528,7 @@ function drawSettings() {
   // each multiple shows the size it draws for the resolution chosen above (rounded to an even number of lines)
   const upTo = (f) => `${Math.round((s.height * f) / 2) * 2}p`;
   const upBox = document.querySelector('[data-setting="upscale"]');
-  for (const sel of [upBox, "#fg-field", '[data-setting="frame_mode"]', '[data-setting="interpolator"]', "#linear-field", "#sharp-field", "#rcas-field"]) {
+  for (const sel of [upBox, "#fg-field", '[data-setting="frame_mode"]', '[data-setting="interpolator"]', "#gpu-queue-field", "#tearing-field", "#linear-field", "#sharp-field", "#rcas-field"]) {
     (typeof sel === "string" ? document.querySelector(sel) : sel).closest(".field").hidden = !gpuOk;
   }
   for (const id of ["cam-switch", "imm-switch"]) $(id).closest(".field").hidden = !metal;
@@ -1570,9 +1572,10 @@ function drawSettings() {
   // Frame generation is a target: a multiple of the stream's rate (the console streams 60, the rest are made here). The display's refresh
   // rate caps it, and the adaptive frame rate (always on) steps it down in steps of 5 fps when this Mac cannot keep it up with every filter on.
   const nativeHz = 60; // the stream always runs at 60: what the game does not render is dropped as repeats, and at least 30 frames a second are kept
-  const fg = [10, 15, 20, 25, 30].includes(s.frame_gen) ? s.frame_gen : 20;
+  const lowLatency = s.frame_mode === "low_latency";
+  const fg = lowLatency ? 10 : [10, 15, 20, 25, 30].includes(s.frame_gen) ? s.frame_gen : 20;
   const target = (nativeHz * fg) / 10;
-  buildSeg(document.querySelector('[data-setting="frame_gen"]'), [[10, "Off"], [15, "1.5×", `${nativeHz * 1.5} fps`], [20, "2×", `${nativeHz * 2} fps`], [25, "2.5×", `${nativeHz * 2.5} fps`], [30, "3×", `${nativeHz * 3} fps`]], fg, (v) => save({ frame_gen: v }), (v) => v !== 10 && !gpuOk, "Needs the GPU, not available on this device");
+  buildSeg(document.querySelector('[data-setting="frame_gen"]'), [[10, "Off"], [15, "1.5×", `${nativeHz * 1.5} fps`], [20, "2×", `${nativeHz * 2} fps`], [25, "2.5×", `${nativeHz * 2.5} fps`], [30, "3×", `${nativeHz * 3} fps`]], fg, (v) => save({ frame_gen: v }), (v) => v !== 10 && (!gpuOk || lowLatency), lowLatency ? "Low Latency presents real frames only" : "Needs the GPU, not available on this device");
   const eff = effectiveRate(target, S.info.display_hz || 0);
   const fallback = " If this Mac cannot keep that up with every filter on, the rate is lowered automatically, gently and in steps of 5 fps.";
   const gen = fg !== 10 && gpuOk && eff.hz > nativeHz * 1.01;
@@ -1581,8 +1584,14 @@ function drawSettings() {
       : !gen ? `Your display refreshes at ${hz} Hz, which the stream's ${nativeHz} already fills, so nothing is generated.`
         : eff.hz < target - 0.5 ? `Aims for ${target} frames per second, but your ${hz} Hz display shows at most ${Math.round(eff.hz)}.${fallback}`
           : `${nativeHz} → ${target} frames per second: the console sends ${nativeHz}, the rest are generated here.${eff.capped ? " Without variable refresh some frames stay on screen one refresh and some two." : ""}${fallback}`;
-  buildSeg(document.querySelector('[data-setting="frame_mode"]'), [["smooth", "Smooth"], ["zero_latency", "Low latency"]], s.frame_mode || "smooth", (v) => save({ frame_mode: v }), () => !gen, "Only used when frames are generated");
-  $("mode-hint").textContent = !gen ? `Only used when frames are generated (frame generation on, and a display above the stream's ${nativeHz} Hz).` : (s.frame_mode === "smooth" ? "Interpolated between real frames: the smoothest picture. It adds about one frame of delay (17 ms at 60 fps), which is still low enough to feel responsive; camera prediction hides most of it when you look around. A smoothing buffer holds the picture back by how late the slowest recent frames arrive (up to 25 ms), so a late frame does not stall the motion." : "Lowest delay: real frames are shown the instant they arrive and extra frames are predicted forward. Nothing is added, but fast edges can show small artifacts.");
+  buildSeg(document.querySelector('[data-setting="frame_mode"]'), [["low_latency", "Low Latency"], ["zero_latency", "Balanced"], ["smooth", "Smooth"]], s.frame_mode || "smooth", (v) => save({ frame_mode: v, ...(v !== "smooth" ? { frame_gen: 10 } : {}), gpu_frames: v === "low_latency" ? 1 : 2 }));
+  $("mode-hint").textContent = lowLatency
+    ? "Newest decoded picture, selected after display/GPU availability. No interpolation or jitter buffering. Under load, optional image processing is skipped to keep input responsive. This cannot speed up the console's simulation or encoder."
+    : s.frame_mode === "zero_latency"
+      ? "Deadline-based selection with at most 4 ms of arrival slack, no future-frame interpolation. Frame generation is off initially; enable prediction above if desired. Optional processing is reduced under load."
+      : "Timeline-based interpolation adds one source interval (about 17 ms at 60 fps) and an adaptive jitter buffer of at most 25 ms. Frame generation improves perceived motion, not input response.";
+  buildSeg(document.querySelector('[data-setting="gpu_frames"]'), [[1, "Try one"], [2, "Up to two"]], s.gpu_frames || 2, (v) => save({ gpu_frames: v }));
+  setSwitch("tearing-switch", !!s.allow_tearing, (on) => save({ allow_tearing: on }), gpuOk);
   const dbg = $("debug-switch");
   const interp = !S.info.metalfx ? "builtin" : ["builtin", "metalfx", "dynamic"].includes(s.interpolator) ? s.interpolator : "metalfx";
   const smoothGen = gen && (s.frame_mode || "smooth") === "smooth";
@@ -2507,6 +2516,16 @@ try { dbgFolded = localStorage.getItem("openps.dbgfold") === "on"; } catch { /* 
 let dbgTimer = 0;
 const dbgPct = (x) => `${Math.round((x ?? 0) * 100)} %`;
 const dbgMs = (x, d = 1) => `${Number(x ?? 0).toFixed(d)} ms`;
+// The scene cadence is an estimate from the video (the console sends no render timestamps): say so, with its state and confidence.
+function sceneFps(c) {
+  const n = (x) => Math.round(x || 0);
+  const conf = `${Math.round((c.confidence || 0) * 100)} % confidence`;
+  const bounds = `${n(c.scene_fps_low)}–${n(c.scene_fps_high)}`;
+  if (c.state === "estimated") return `${n(c.scene_fps)} fps estimated (${bounds}, ${conf})`;
+  if (c.state === "static") return `static scene; last estimate ${n(c.scene_fps)} fps, ${(c.estimate_age_s || 0).toFixed(1)} s old`;
+  if (c.state === "uncertain") return `uncertain: ${bounds} fps (${conf})${c.scene_fps > 0 ? `; last estimate ${n(c.scene_fps)} fps` : ""}`;
+  return "measuring";
+}
 function debugModel() {
   const r = S.render, st = S.settings || {}, info = S.info || {};
   const metal = !!r && r.renderer === "metal";
@@ -2543,7 +2562,7 @@ function debugModel() {
       : [c.saturation === 1 ? "off" : "on", "Saturation", `${dbgPct(c.saturation)}${c.saturation === 1 ? " (untouched)" : ""}`]);
     const who = r.metalfx_active ? "MetalFX" : r.metalfx_fallback ? "the built-in interpolator (Dynamic: MetalFX paused, the GPU was too busy)" : "the built-in interpolator";
     run.push(!r.generating ? ["off", "Frame generation", st.frame_gen === 10 ? "off by choice: frames are shown as they arrive" : `nothing to generate: the display (${Math.round(r.refresh_hz)} Hz) shows no more than the stream's rate, or the adaptive frame rate holds it there`]
-      : ["on", "Frame generation", `${mult}× to ${Math.round(r.target_hz)} Hz by ${who}, ${c.smooth ? "Smooth (one frame of delay)" : "Low latency (predicts forward)"}`]);
+      : ["on", "Frame generation", `${mult}× to ${Math.round(r.target_hz)} Hz by ${who}, ${c.smooth ? "Smooth (one frame of delay)" : "Balanced (predicts forward)"}`]);
     run.push(c.camera ? ["on", "Camera compensation", r.camera_active ? `active, ${Math.round(r.camera_lag_ms)} ms lag, ${dbgPct(r.camera_explained)} explained` : "armed, nothing to compensate now"] : ["off", "Camera compensation", "off"]);
     run.push(r.generating ? [r.input_prior_active ? "on" : "off", "Input motion prior", r.input_prior_active ? `the stick's motion (${Math.round(r.camera_lag_ms)} ms lag, ${dbgPct(r.camera_explained)} explained) guides the motion search` : "learning the game's response to the stick (needs a few seconds of camera movement), or the picture alone is used"] : ["off", "Input motion prior", "frame generation is off"]);
     run.push([c.immersion ? "on" : "off", "Immersion", c.immersion ? "on (glow in the black bars)" : "off"]);
@@ -2574,14 +2593,26 @@ function debugModel() {
 
     // timing
     const interval = 1000 / Math.max(1, r.effective_hz || 60);
+    const latency = r.latency || {};
+    const cadence = r.cadence || {};
+    const quantiles = (values) => (values || [0, 0, 0]).map((v) => dbgMs(v)).join(" / ");
     add("Timing and GPU", [
+      ["on", "Presentation policy", c.low_latency ? "Low Latency: newest decoded frame" : c.smooth ? "Smooth: content timeline" : "Balanced: deadline selection"],
+      ["on", "Display scheduler", `${latency.display_link ? "CAMetalDisplayLink" : "measured fallback"}; ${c.allow_tearing ? "tearing allowed" : "synchronized"}, lead ${dbgMs(latency.render_lead_ms || 0)}, ${latency.missed_deadlines || 0} missed deadlines`],
+      [latency.samples ? "on" : "off", "Decode → display p50/p95/p99", `${quantiles(latency.decode_present_ms)}; ${latency.samples || 0} actual presented-time samples; ${latency.presentation_estimates || 0} callbacks without actual timestamps (excluded)`],
+      ["on", "Generated source age p50/p95/p99", quantiles(latency.generated_age_ms)],
+      [latency.optional_skipped ? "warn" : "off", "Deadline protection", latency.optional_skipped ? "optional upscaling and image processing bypassed under load" : "no optional processing bypassed"],
       ["on", "Game renders", `${Math.round(r.content_fps)} fps of distinct pictures (stream ${Math.round(r.source_fps)} fps${r.repeat_share > 0.05 ? `, ${dbgPct(r.repeat_share)} repeats` : ""})`],
+      [cadence.state === "estimated" ? "on" : "warn", "Estimated scene FPS", sceneFps(cadence)],
+      ["on", "Rates", `decoded ${Math.round(cadence.decoded_fps || 0)}, real shown ${Math.round(cadence.real_fps || 0)}, generated ${Math.round(cadence.generated_fps || 0)} per second`],
+      [cadence.transport_lost > 0 || cadence.stale_ids > 0 ? "warn" : "on", "Stream identity", `${cadence.transport_lost || 0} lost, ${cadence.uncertain || 0} unclassified, ${cadence.stale_ids || 0} stale ids; timestamps ${cadence.timestamps || "inferred"}`],
+      [cadence.predictions_capped > 0 || cadence.metalfx_phase_fallbacks > 0 ? "warn" : "off", "Generation limits", `${cadence.predictions_capped || 0} predictions past the cap shown as the real frame; ${cadence.metalfx_phase_fallbacks || 0} non-midpoint phases drawn without MetalFX (pair ${dbgMs(cadence.metalfx_pair_ms || 0)})`],
       ["on", "Shown", `${r.shown_interval_ms > 0 ? Math.round(1000 / r.shown_interval_ms) : 0} fps on screen, target ${Math.round(r.effective_hz)} Hz`],
       [r.shown_jitter_ms > 2.5 || r.shown_late > 0 ? "warn" : "on", "Frame pacing", `±${dbgMs(r.shown_jitter_ms)}, longest gap ${dbgMs(r.shown_max_ms)}, ${r.shown_late} late in the last 2 s`],
       [r.gpu_ms > 0.7 * interval ? "warn" : "on", "GPU time", `${dbgMs(r.gpu_ms, 2)} per picture of ${dbgMs(interval)}; ${r.gpu_inflight} in flight`],
       ["on", "Latency", `frame wait ${dbgMs(r.frame_wait_ms)}, to the screen ${dbgMs(r.present_latency_ms)}, queue ${dbgMs(r.queue_delay_ms)}, network jitter ${dbgMs(r.network_jitter_ms)}`],
-      [r.playout_ms > 0.5 ? "on" : "off", "Smoothing buffer", c.smooth ? `holding the picture back ${dbgMs(r.playout_ms)} (up to 25 ms) so frames that arrive late are still in time` : "not used in Low latency mode"],
-      [r.mailbox_drops > 0 ? "warn" : "on", "Frames", `${r.real_frames} real, ${r.generated} generated, ${r.presented} shown; ${r.mailbox_drops} dropped for being late, ${r.mailbox_len} waiting`],
+      [r.playout_ms > 0.5 ? "on" : "off", "Smoothing buffer", c.smooth ? `holding the picture back ${dbgMs(r.playout_ms)} (up to 25 ms) so frames that arrive late are still in time` : "not used in Low Latency or Balanced"],
+      [r.mailbox_drops > 0 || latency.stale_drops > 0 ? "warn" : "on", "Frames", `${r.real_frames} real, ${r.generated} generated, ${r.presented} shown; ${r.mailbox_drops} overflow drops, ${latency.stale_drops || 0} stale decoded frames discarded, ${r.mailbox_len} waiting`],
       [r.errors > 0 ? "bad" : "on", "GPU errors", String(r.errors)],
     ]);
   }
@@ -2599,6 +2630,9 @@ function debugModel() {
   const a = S.audio;
   const pads = S.controller?.pads || [];
   add("Sound and controls", [
+    sm?.input_capture_to_send_samples
+      ? ["on", "Input capture → send p50/p95/p99", `${[sm.input_capture_to_send_p50_us, sm.input_capture_to_send_p95_us, sm.input_capture_to_send_p99_us].map((us) => dbgMs(us / 1000)).join(" / ")}; ${sm.input_capture_to_send_samples} samples, ${sm.input_states_coalesced} continuous states coalesced (client socket submission, not console receipt)`]
+      : ["off", "Input capture → send", "waiting for timestamped input; does not measure console or display latency"],
     !a ? ["off", "Audio", "reading…"] : !a.available || a.problem ? ["bad", "Audio", a.problem || "not available"]
       : [a.underruns > 0 || a.errors > 0 ? "warn" : "on", "Audio", `on, volume ${Math.round(a.volume ?? 100)} %; ${a.decoded} packets decoded, ${a.errors} errors, ${a.underruns} underruns, ${a.overruns} overruns`],
     pads.length ? ["on", "Controller", pads.map((p) => `${p.kind}${Number.isFinite(p.batteryLevel) ? ` ${Math.round(p.batteryLevel * 100)} %${p.charging ? " charging" : ""}` : ""}`).join(", ")] : ["off", "Controller", "none connected"],

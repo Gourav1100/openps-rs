@@ -80,8 +80,15 @@ impl InputRunner {
                         Ok(first) => {
                             for m in std::iter::once(first).chain(rx.try_iter()) {
                                 match m {
-                                    Msg::Press(inp, held) => {
-                                        engine.on_press(inp, &held);
+                                    Msg::Press(inp, held, at) => {
+                                        if hub2.apply_event(held.clone(), at) {
+                                            engine.on_press(inp, &held);
+                                        }
+                                        engine.tick(t0.elapsed().as_secs_f64());
+                                    }
+                                    Msg::Release(held, at) => {
+                                        hub2.apply_event(held, at);
+                                        engine.tick(t0.elapsed().as_secs_f64());
                                     }
                                     Msg::Ui(e) => engine.push_ui_event(e),
                                     Msg::Hotkey(h) => engine.request(h),

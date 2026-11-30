@@ -7,12 +7,15 @@ use openps_input::keys::{Input, Key, MouseInput};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 /// Messages for the engine thread.
 #[derive(Debug)]
 pub enum Msg {
     /// A key or button went down (not auto-repeat); carries everything held at that moment (hotkey chords).
-    Press(Input, BTreeSet<Input>),
+    Press(Input, BTreeSet<Input>, Instant),
+    /// A release carries its own held-state snapshot, so a quick click cannot disappear.
+    Release(BTreeSet<Input>, Instant),
     Ui(UiEvent),
     Hotkey(Hotkey),
     /// Something was released: tick now instead of at the next poll (a release must not be slower than a press).
@@ -23,6 +26,10 @@ pub enum Msg {
 #[derive(Default)]
 struct HubState {
     pressed: BTreeSet<Input>,
+    /// State of the last event processed by the engine (not the newest captured event).
+    mapped_pressed: Option<BTreeSet<Input>>,
+    captured_at: Option<Instant>,
+    invalid_before: Option<Instant>,
     /// Momentary inputs (scroll ticks): visible for exactly one snapshot.
     pulses: BTreeSet<Input>,
     focused: bool,
@@ -49,10 +56,13 @@ impl InputHub {
     }
 
     pub fn attach(&self, tx: Sender<Msg>) {
+        let mut s = lock(&self.state);
+        s.mapped_pressed = Some(s.pressed.clone());
         *lock(&self.tx) = Some(tx);
     }
     pub fn detach(&self) {
         *lock(&self.tx) = None;
+        lock(&self.state).mapped_pressed = None;
     }
     pub fn send(&self, m: Msg) {
         if let Some(tx) = lock(&self.tx).as_ref() {
@@ -61,34 +71,25 @@ impl InputHub {
     }
 
     fn pressed_input(&self, inp: Input, down: bool, repeat: bool) {
-        let press = {
-            let mut s = lock(&self.state);
-            if down && !s.focused {
-                return; // a key-down while unfocused would never get its key-up: it would stay "held"
-            }
-            if down {
-                let fresh = s.pressed.insert(inp);
-                if fresh && !repeat {
-                    let shift = s.pressed.contains(&Input::Key(Key::LEFT_SHIFT))
-                        || s.pressed.contains(&Input::Key(Key::RIGHT_SHIFT));
-                    if let (Input::Key(k), Some(log)) = (inp, s.log.as_mut()) {
-                        if log.len() < MAX_LOG {
-                            log.push_back((k, shift));
-                        }
+        let captured_at = Instant::now();
+        let mut s = lock(&self.state);
+        if down && !s.focused {
+            return; // a key-down while unfocused would never get its key-up: it would stay "held"
+        }
+        if down {
+            let fresh = s.pressed.insert(inp);
+            if fresh && !repeat {
+                let shift = s.pressed.contains(&Input::Key(Key::LEFT_SHIFT))
+                    || s.pressed.contains(&Input::Key(Key::RIGHT_SHIFT));
+                if let (Input::Key(k), Some(log)) = (inp, s.log.as_mut()) {
+                    if log.len() < MAX_LOG {
+                        log.push_back((k, shift));
                     }
                 }
-                (!repeat && fresh).then(|| s.pressed.clone())
-            } else {
-                let was = s.pressed.remove(&inp);
-                if was {
-                    drop(s);
-                    self.send(Msg::Wake);
-                }
-                return;
+                self.send(Msg::Press(inp, s.pressed.clone(), captured_at));
             }
-        };
-        if let Some(p) = press {
-            self.send(Msg::Press(inp, p));
+        } else if s.pressed.remove(&inp) {
+            self.send(Msg::Release(s.pressed.clone(), captured_at));
         }
     }
 
@@ -108,6 +109,7 @@ impl InputHub {
 
     /// A wheel event: one tick in the dominant direction of each axis, whatever the magnitude.
     pub fn wheel(&self, dx: f64, dy: f64) {
+        let captured_at = Instant::now();
         let mut s = lock(&self.state);
         if !s.focused {
             return;
@@ -117,6 +119,9 @@ impl InputHub {
         }
         if dx.is_finite() && dx != 0.0 {
             s.pulses.insert(Input::Mouse(if dx < 0.0 { MouseInput::SCROLL_LEFT } else { MouseInput::SCROLL_RIGHT }));
+        }
+        if !s.pulses.is_empty() {
+            s.captured_at.get_or_insert(captured_at);
         }
     }
 
@@ -128,6 +133,11 @@ impl InputHub {
         if !focused {
             s.pressed.clear();
             s.pulses.clear();
+            if let Some(mapped) = s.mapped_pressed.as_mut() {
+                mapped.clear();
+            }
+            s.captured_at = Some(Instant::now());
+            s.invalid_before = s.captured_at;
         }
     }
     pub fn focused(&self) -> bool {
@@ -147,11 +157,18 @@ impl InputHub {
         let mut s = lock(&self.state);
         s.pressed.clear();
         s.pulses.clear();
+        if let Some(mapped) = s.mapped_pressed.as_mut() {
+            mapped.clear();
+        }
+        s.captured_at = None;
+        s.invalid_before = Some(Instant::now());
     }
 
     /// Drop pending scroll ticks.
     pub fn clear_pulses(&self) {
-        lock(&self.state).pulses.clear();
+        let mut s = lock(&self.state);
+        s.pulses.clear();
+        s.captured_at = None;
     }
 
     /// What is held right now, plus this tick's pulses (which are consumed).
@@ -160,6 +177,29 @@ impl InputHub {
         let mut p = s.pressed.clone();
         p.extend(std::mem::take(&mut s.pulses));
         p
+    }
+
+    pub(crate) fn apply_event(&self, held: BTreeSet<Input>, captured_at: Instant) -> bool {
+        let mut s = lock(&self.state);
+        let current = s.focused && s.invalid_before.is_none_or(|reset| captured_at >= reset);
+        if current {
+            s.mapped_pressed = Some(held);
+            s.captured_at = Some(s.captured_at.map_or(captured_at, |old| old.min(captured_at)));
+        }
+        current
+    }
+
+    pub(crate) fn take_snapshot(
+        &self,
+        dx: f64,
+        dy: f64,
+        mouse_at: Option<Instant>,
+    ) -> openps_input::mapping::InputSnapshot {
+        let mut s = lock(&self.state);
+        let mut pressed = s.mapped_pressed.as_ref().unwrap_or(&s.pressed).clone();
+        pressed.extend(std::mem::take(&mut s.pulses));
+        let captured_at = s.captured_at.take().into_iter().chain(mouse_at).min();
+        openps_input::mapping::InputSnapshot { pressed, mouse_dx: dx, mouse_dy: dy, captured_at }
     }
     pub fn pressed(&self) -> BTreeSet<Input> {
         lock(&self.state).pressed.clone()
@@ -186,6 +226,23 @@ mod tests {
     }
 
     #[test]
+    fn focus_reset_discards_old_queued_presses_even_after_focus_returns() {
+        let h = InputHub::new();
+        h.set_focused(true);
+        let at = Instant::now();
+        h.set_focused(false);
+        h.set_focused(true);
+        assert!(!h.apply_event([k(Key::W)].into(), at));
+        assert!(h.take_snapshot(0.0, 0.0, None).pressed.is_empty());
+        let current = Instant::now();
+        assert!(h.apply_event([k(Key::W)].into(), current));
+        let snapshot = h.take_snapshot(0.0, 0.0, None);
+        assert!(snapshot.pressed.contains(&k(Key::W)));
+        assert_eq!(snapshot.captured_at, Some(current));
+        assert_eq!(h.take_snapshot(0.0, 0.0, None).captured_at, None);
+    }
+
+    #[test]
     fn press_hold_release_and_repeat() {
         let h = InputHub::new();
         h.set_focused(true);
@@ -198,7 +255,7 @@ mod tests {
         let msgs: Vec<_> = rx.try_iter().collect();
         assert_eq!(msgs.len(), 2, "one press message per physical press: {msgs:?}");
         assert!(
-            matches!(&msgs[1], Msg::Press(i, held) if *i == k(Key::LEFT_SHIFT) && held.contains(&k(Key::W))),
+            matches!(&msgs[1], Msg::Press(i, held, _) if *i == k(Key::LEFT_SHIFT) && held.contains(&k(Key::W))),
             "{msgs:?}"
         );
         h.key_event("KeyW", false, false);

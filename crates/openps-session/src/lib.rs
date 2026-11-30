@@ -14,6 +14,12 @@
 //!   than buffering without limit, and a dropped video frame triggers an IDR request (the decoder lost a
 //!   reference). Lifecycle notices (`Connected`, `Failed`, `Closed`) always get through.
 //! * The link is abstract ([`link::Link`]), so the whole stack runs against an in-memory console in tests.
+//! * Pad submissions wake the runner independently of rendering. Unsent stick-only states coalesce per pad;
+//!   button, trigger and touch changes remain ordered. No polling rate or protocol timer is changed.
+//! * [`Stats`] reports capture-to-socket p50/p95/p99 for states carrying [`ControllerState::captured_at`].
+//!   Each update is sampled once, after its last feedback datagram is submitted; unchanged states,
+//!   idle resends and locally dropped submissions are excluded. Coalesced samples use the oldest
+//!   capture in the coalesced batch (a conservative bound), so retained button edges do not appear artificially young.
 
 pub mod link;
 mod runner;
@@ -23,9 +29,10 @@ use openps_stream::{Event, StreamConfig};
 use openps_takion::handshake::HandshakeConfig;
 use openps_takion::proto::StreamInfoPayload;
 use openps_takion::senkusha::{SenkushaConfig, SenkushaResult};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -144,6 +151,39 @@ pub struct Stats {
     pub other_events_dropped: u64,
     /// Inbound datagrams dropped because the runner was too far behind.
     pub datagrams_dropped: u64,
+    /// Unsent stick-only states replaced by a newer state; digital/trigger/touch changes are never replaced.
+    pub input_states_coalesced: u64,
+    /// Timed input updates successfully submitted to the transport since session start.
+    /// Untimed, unchanged, invalid-pad and failed/dropped sends are excluded.
+    pub input_capture_to_send_samples: u64,
+    /// Nearest-rank percentiles over the last 1024 timed updates, in microseconds (zero before any samples).
+    /// Oldest capture in each coalesced batch to successful socket submission (a conservative bound).
+    /// NOT console receipt or input-to-photon latency.
+    pub input_capture_to_send_p50_us: u64,
+    pub input_capture_to_send_p95_us: u64,
+    pub input_capture_to_send_p99_us: u64,
+}
+
+type PendingPad = Arc<Mutex<Option<ControllerState>>>;
+
+#[derive(Default)]
+pub(crate) struct InputLatency {
+    count: u64,
+    recent: VecDeque<u64>,
+}
+
+impl InputLatency {
+    pub(crate) fn record(&mut self, elapsed: Duration) {
+        self.count += 1;
+        if self.recent.len() == 1024 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(elapsed.as_micros().min(u64::MAX as u128) as u64);
+    }
+
+    fn snapshot(&self) -> (u64, Vec<u64>) {
+        (self.count, self.recent.iter().copied().collect())
+    }
 }
 
 #[derive(Default)]
@@ -159,11 +199,15 @@ pub(crate) struct Shared {
     pub(crate) video_frames_dropped: AtomicU64,
     pub(crate) other_events_dropped: AtomicU64,
     pub(crate) datagrams_dropped: AtomicU64,
+    pending_pads: Mutex<[Option<PendingPad>; 4]>,
+    pub(crate) input_states_coalesced: AtomicU64,
+    pub(crate) input_latency: Mutex<InputLatency>,
 }
 
 pub(crate) enum Msg {
     Datagram(Vec<u8>),
     Cmd(Command),
+    Pad(usize, PendingPad),
     LinkClosed(String),
 }
 
@@ -185,9 +229,41 @@ pub struct Commander {
 
 impl Commander {
     pub fn send(&self, cmd: Command) {
+        // Serialise producers with their wakeups; never replace a state the runner has already taken.
+        let mut pending = self.shared.pending_pads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let msg = match cmd {
+            Command::Pad { pad, mut state } if pad < pending.len() => {
+                if let Some(slot) = &pending[pad] {
+                    let mut queued = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(previous) = queued.as_ref() {
+                        if previous.buttons == state.buttons
+                            && previous.l2 == state.l2
+                            && previous.r2 == state.r2
+                            && previous.touch == state.touch
+                            && previous.touch2 == state.touch2
+                        {
+                            // A retained button edge may precede the newest stick sample.
+                            state.captured_at = previous.captured_at.into_iter().chain(state.captured_at).min();
+                            *queued = Some(state);
+                            self.shared.input_states_coalesced.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                let slot = Arc::new(Mutex::new(Some(state)));
+                pending[pad] = Some(slot.clone());
+                Msg::Pad(pad, slot)
+            }
+            cmd => {
+                // A disconnect, presence change or sensor command is an ordering barrier.
+                pending.fill(None);
+                Msg::Cmd(cmd)
+            }
+        };
         self.shared.inbound.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(Msg::Cmd(cmd)).is_err() {
+        if self.tx.send(msg).is_err() {
             self.shared.inbound.fetch_sub(1, Ordering::Relaxed); // runner already gone
+            pending.fill(None);
         }
     }
 
@@ -249,6 +325,16 @@ impl Handle {
 
     pub fn stats(&self) -> Stats {
         let s = &self.shared;
+        let (samples, mut recent) =
+            s.input_latency.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        recent.sort_unstable();
+        let percentile = |p: usize| {
+            if recent.is_empty() {
+                0
+            } else {
+                recent[(recent.len() * p).div_ceil(100) - 1]
+            }
+        };
         Stats {
             datagrams_in: s.datagrams_in.load(Ordering::Relaxed),
             datagrams_out: s.datagrams_out.load(Ordering::Relaxed),
@@ -256,6 +342,11 @@ impl Handle {
             video_frames_dropped: s.video_frames_dropped.load(Ordering::Relaxed),
             other_events_dropped: s.other_events_dropped.load(Ordering::Relaxed),
             datagrams_dropped: s.datagrams_dropped.load(Ordering::Relaxed),
+            input_states_coalesced: s.input_states_coalesced.load(Ordering::Relaxed),
+            input_capture_to_send_samples: samples,
+            input_capture_to_send_p50_us: percentile(50),
+            input_capture_to_send_p95_us: percentile(95),
+            input_capture_to_send_p99_us: percentile(99),
         }
     }
 
@@ -290,4 +381,81 @@ impl Drop for Handle {
 /// Start a session on `link`. Returns immediately; progress arrives as [`Notice`]s.
 pub fn connect(link: Link, params: ConnectParams) -> Handle {
     runner::spawn(link, params)
+}
+
+#[cfg(test)]
+mod input_queue_tests {
+    use super::*;
+    use openps_input::state::Button;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn queued_sticks_coalesce_but_press_and_release_are_barriers() {
+        let (tx, rx) = channel();
+        let shared = Arc::new(Shared::default());
+        let c = Commander { tx, shared: shared.clone() };
+        let captured = std::time::Instant::now();
+        let mut state = ControllerState { captured_at: Some(captured), ..Default::default() };
+        for i in 0..100 {
+            state.left_x = i as f64 / 100.0;
+            c.set_pad(0, state.clone());
+            state.captured_at = Some(std::time::Instant::now());
+        }
+        state.buttons.insert(Button::CROSS);
+        c.set_pad(0, state.clone());
+        state.buttons.clear();
+        c.set_pad(0, state);
+        let states: Vec<_> = rx
+            .try_iter()
+            .map(|m| {
+                let Msg::Pad(pad, slot) = m else { panic!("expected pad") };
+                assert_eq!(pad, 0);
+                let state = slot.lock().unwrap().take().unwrap();
+                state
+            })
+            .collect();
+        assert_eq!(states.len(), 3, "one latest stick state, then both button edges");
+        assert_eq!(states[0].left_x, 0.99);
+        assert_eq!(states[0].captured_at, Some(captured));
+        assert!(!states[0].buttons.contains(&Button::CROSS));
+        assert!(states[1].buttons.contains(&Button::CROSS));
+        assert!(!states[2].buttons.contains(&Button::CROSS));
+        assert_eq!(shared.inbound.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.input_states_coalesced.load(Ordering::Relaxed), 99);
+    }
+
+    #[test]
+    fn taken_states_and_non_pad_commands_cannot_be_coalesced_backwards() {
+        let (tx, rx) = channel();
+        let shared = Arc::new(Shared::default());
+        let c = Commander { tx, shared };
+        c.set_pad(0, ControllerState::default());
+        let Msg::Pad(_, slot) = rx.recv().unwrap() else { panic!("expected pad") };
+        slot.lock().unwrap().take();
+        c.set_pad(0, ControllerState::default());
+        c.send(Command::PadConnected { pad: 0, connected: false });
+        c.set_pad(0, ControllerState::default());
+        assert_eq!(rx.try_iter().count(), 3, "consumption and control commands are barriers");
+    }
+
+    #[test]
+    fn latency_percentiles_are_bounded_and_exposed_through_session_stats() {
+        let (tx, _rx) = channel();
+        let (_ntx, nrx) = channel();
+        let shared = Arc::new(Shared::default());
+        let h = Handle { tx, rx: nrx, shared: shared.clone(), threads: vec![] };
+        assert_eq!(h.stats().input_capture_to_send_samples, 0);
+        {
+            let mut latency = shared.input_latency.lock().unwrap();
+            for us in 1..=1100 {
+                latency.record(Duration::from_micros(us));
+            }
+            assert_eq!(latency.recent.len(), 1024);
+        }
+        let stats = h.stats();
+        assert_eq!(stats.input_capture_to_send_samples, 1100);
+        assert_eq!(stats.input_capture_to_send_p50_us, 588);
+        assert_eq!(stats.input_capture_to_send_p95_us, 1049);
+        assert_eq!(stats.input_capture_to_send_p99_us, 1090);
+    }
 }

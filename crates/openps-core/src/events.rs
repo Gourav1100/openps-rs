@@ -32,6 +32,11 @@ pub struct StreamStats {
     pub video_frames_dropped: u64,
     pub datagrams_in: u64,
     pub datagrams_out: u64,
+    pub input_states_coalesced: u64,
+    pub input_capture_to_send_samples: u64,
+    pub input_capture_to_send_p50_us: u64,
+    pub input_capture_to_send_p95_us: u64,
+    pub input_capture_to_send_p99_us: u64,
 }
 
 pub trait EventSink: Send + Sync {

@@ -71,6 +71,34 @@ test("the frame interpolator is Built-in, MetalFX or Dynamic, below the frame mo
   assert.match(app, /save\(\{ interpolator: v \}\)/);
 });
 
+test("presentation policy works without frame generation and exposes explicit queue and tearing choices", () => {
+  const settings = fn("drawSettings");
+  assert.match(settings, /\["low_latency", "Low Latency"\], \["zero_latency", "Balanced"\], \["smooth", "Smooth"\]/);
+  assert.doesNotMatch(settings, /frame_mode: v \}\), \(\) => !gen/);
+  assert.match(settings, /v !== "smooth" \? \{ frame_gen: 10 \}/);
+  assert.match(settings, /lowLatency \? 10/);
+  assert.match(html, /data-setting="gpu_frames"/);
+  assert.match(settings, /save\(\{ gpu_frames: v \}\)/);
+  assert.match(html, /id="tearing-switch"[^>]*role="switch"/);
+  assert.match(settings, /save\(\{ allow_tearing: on \}\)/);
+});
+
+test("input timing readout converts microseconds and distinguishes missing measurements", () => {
+  const state = { settings: {}, info: {}, session: { state: "connected" }, input: {}, stream: null };
+  const model = new Function("S", "dbgMs", `${fn("debugModel")}; return debugModel;`)(state, (ms) => `${ms.toFixed(1)} ms`);
+  const inputRow = () => model().find((s) => s.title === "Sound and controls").rows[0];
+  assert.equal(inputRow()[0], "off");
+  assert.match(inputRow()[2], /waiting for timestamped input/);
+  state.stream = {
+    kbps: 15000, fps: 60, input_capture_to_send_samples: 7, input_states_coalesced: 4,
+    input_capture_to_send_p50_us: 1250, input_capture_to_send_p95_us: 2500, input_capture_to_send_p99_us: 9000,
+  };
+  assert.equal(inputRow()[0], "on");
+  assert.match(inputRow()[2], /1\.3 ms \/ 2\.5 ms \/ 9\.0 ms/);
+  assert.match(inputRow()[2], /7 samples, 4 continuous states coalesced/);
+  assert.match(inputRow()[2], /not console receipt/);
+});
+
 test("the FSR engine says what it is and why FSR 3 and 4 are not offered", () => {
   const hint = app.match(/function paintEngineHint\(s\) \{[\s\S]*?\n\}/)?.[0];
   assert.ok(hint, "paintEngineHint exists");
@@ -168,4 +196,12 @@ test("the smoothing buffer is always on and the Debug bar says what it does", ()
   assert.doesNotMatch(app, /"Above the display's rate"/, "the option to run above the refresh rate is gone");
   // frames are generated whenever a multiple is chosen and the display shows more than the stream's rate
   assert.match(app, /const gen = fg !== 10 && gpuOk && eff\.hz > nativeHz \* 1\.01/);
+});
+
+test("the scene rate is labelled as an estimate with its state, bounds and confidence", () => {
+  const sceneFps = new Function(`${fn("sceneFps")}; return sceneFps;`)();
+  assert.equal(sceneFps({}), "measuring");
+  assert.equal(sceneFps({ state: "estimated", scene_fps: 29.7, scene_fps_low: 29.5, scene_fps_high: 30, confidence: 1 }), "30 fps estimated (30–30, 100 % confidence)");
+  assert.match(sceneFps({ state: "static", scene_fps: 60, estimate_age_s: 4.25 }), /^static scene; last estimate 60 fps, 4\.3 s old$/);
+  assert.match(sceneFps({ state: "uncertain", scene_fps_low: 20, scene_fps_high: 45, confidence: 0.6 }), /^uncertain: 20–45 fps \(60 % confidence\)$/);
 });

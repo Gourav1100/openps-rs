@@ -34,11 +34,13 @@ pub struct InputSnapshot {
     pub pressed: BTreeSet<Input>,
     pub mouse_dx: f64,
     pub mouse_dy: f64,
+    /// Earliest client capture represented by this snapshot.
+    pub captured_at: Option<std::time::Instant>,
 }
 
 impl InputSnapshot {
     pub fn new(pressed: impl IntoIterator<Item = Input>, dx: f64, dy: f64) -> Self {
-        Self { pressed: pressed.into_iter().collect(), mouse_dx: dx, mouse_dy: dy }
+        Self { pressed: pressed.into_iter().collect(), mouse_dx: dx, mouse_dy: dy, captured_at: None }
     }
 }
 
@@ -218,6 +220,7 @@ impl Mapper {
                 pressed: snap.pressed.clone(),
                 mouse_dx: fin(snap.mouse_dx),
                 mouse_dy: fin(snap.mouse_dy),
+                captured_at: snap.captured_at,
             };
             &clean
         };
@@ -237,7 +240,7 @@ impl Mapper {
             .map(|b| (*b).clone())
             .collect();
 
-        let mut st = ControllerState::default();
+        let mut st = ControllerState { captured_at: snap.captured_at, ..Default::default() };
         let mut targets: HashMap<Stick, f64> =
             [(Stick::LeftX, 0.0), (Stick::LeftY, 0.0), (Stick::RightX, 0.0), (Stick::RightY, 0.0)].into();
         let mut gestures: HashSet<Gesture> = HashSet::new();

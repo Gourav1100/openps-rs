@@ -43,6 +43,7 @@ pub fn to_state(raw: &RawPad, deadzone: f64) -> ControllerState {
         r2: raw.r2,
         touch: raw.touch,
         touch2: raw.touch2,
+        captured_at: None,
     }
     .clamped()
 }

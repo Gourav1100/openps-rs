@@ -120,7 +120,7 @@ pub const AUTO_RATE_HZ: u16 = 240;
 /// The render settings a set of stream options asks for. A switched-off filter becomes the value that leaves the picture as it was:
 /// sharpness blend 100 % with an upscaler (the picture as it draws it) or 50 % without (no unsharp mask), adaptive sharpening 0,
 /// saturation 100 %. Frame generation is the chosen multiple of the stream's rate (1.0 when off), the target that the display's refresh
-/// rate caps and the adaptive frame rate lowers; the adaptive frame rate and the smoothing buffer are always on.
+/// rate caps and the adaptive frame rate lowers. Only Smooth uses the jitter buffer; Low Latency disables generation.
 pub fn render_settings(o: &StreamOptions) -> RenderSettings {
     let upscale = Upscale::from_factor(o.upscale_factor());
     let plain_sharpness = if upscale == Upscale::Off { 0.5 } else { 1.0 };
@@ -129,7 +129,11 @@ pub fn render_settings(o: &StreamOptions) -> RenderSettings {
         upscale,
         display_hz: AUTO_RATE_HZ,
         gen_factor: f32::from(tenths) / 10.0,
-        mode: if o.frame_mode == "smooth" { FrameMode::Smooth } else { FrameMode::ZeroLatency },
+        mode: match o.frame_mode.as_str() {
+            "low_latency" => FrameMode::LowLatency,
+            "zero_latency" => FrameMode::ZeroLatency,
+            _ => FrameMode::Smooth,
+        },
         camera: o.camera_comp,
         // the engine upscales (MetalFX's scaler or FSR); the interpolator setting decides who makes the generated frames
         metalfx: o.interpolator != "builtin",
@@ -139,6 +143,8 @@ pub fn render_settings(o: &StreamOptions) -> RenderSettings {
         adaptive: true,
         jitter_buffer: true,
         uncapped: false,
+        allow_tearing: o.allow_tearing,
+        gpu_frames: o.gpu_frames,
         sharpness: if o.sharpness_on { f32::from(o.sharpness.min(200)) / 100.0 } else { plain_sharpness },
         rcas: if o.rcas_on { f32::from(o.rcas.min(200)) / 100.0 } else { 0.0 },
         saturation: if o.saturation_on { f32::from(o.saturation.min(200)) / 100.0 } else { 1.0 },
@@ -307,6 +313,21 @@ impl Video {
                 stats["metalfx_fallback"] = serde_json::Value::Bool(s.metalfx_fallback);
                 stats["gpu_inflight"] = s.gpu_inflight.into();
                 stats["mailbox_len"] = s.mailbox_len.into();
+                stats["latency"] = serde_json::json!({
+                    "decode_present_ms": s.decode_present_ms, "samples": s.decode_present_samples,
+                    "generated_age_ms": s.generated_age_ms, "stale_drops": s.stale_frames_dropped,
+                    "missed_deadlines": s.missed_deadlines, "display_link": s.display_link,
+                    "render_lead_ms": s.render_lead_ms, "optional_skipped": s.optional_processing_skipped,
+                    "presentation_estimates": s.presentation_estimates,
+                });
+                stats["cadence"] = serde_json::json!({
+                    "decoded_fps": s.decoded_fps, "real_fps": s.processed_fps, "generated_fps": s.generated_fps,
+                    "scene_fps": s.scene_fps, "scene_fps_low": s.scene_fps_low, "scene_fps_high": s.scene_fps_high,
+                    "confidence": s.scene_confidence, "state": s.scene_state, "estimate_age_s": s.scene_estimate_age_s,
+                    "transport_lost": s.transport_lost, "uncertain": s.uncertain_frames, "stale_ids": s.stale_ids,
+                    "timestamps": s.timestamp_provenance, "predictions_capped": s.predictions_capped,
+                    "metalfx_phase_fallbacks": s.metalfx_phase_fallbacks, "metalfx_pair_ms": s.metalfx_pair_ms,
+                });
                 stats["finish_guard"] = serde_json::json!({
                     "off": s.finish_guard_off, "slow": s.finish_guard_slow, "limit": s.finish_guard_limit, "ms": s.finish_guard_ms,
                 });
@@ -319,7 +340,8 @@ impl Video {
                 stats["config"] = serde_json::json!({
                     "upscale_factor": c.upscale.factor(), "display_hz": c.display_hz, "gen_factor": c.gen_factor,
                     "smooth": c.mode == FrameMode::Smooth, "camera": c.camera, "metalfx": c.metalfx, "fx_fallback": c.fx_fallback, "fsr": c.fsr,
-                    "linear_light": c.linear_light, "adaptive": c.adaptive,
+                    "linear_light": c.linear_light, "adaptive": c.adaptive, "low_latency": c.mode == FrameMode::LowLatency,
+                    "gpu_frames": c.gpu_frames, "allow_tearing": c.allow_tearing,
                     "sharpness": c.sharpness, "rcas": c.rcas, "saturation": c.saturation, "immersion": c.immersion,
                 });
                 stats
