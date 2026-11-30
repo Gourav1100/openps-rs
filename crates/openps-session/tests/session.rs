@@ -157,6 +157,61 @@ fn microphone_packets_use_session_keys_and_never_replay_pre_mute_audio() {
 }
 
 #[test]
+fn capture_latency_ends_after_transport_submission_and_excludes_local_drops() {
+    use openps_session::link::PacketSink;
+    struct SlowSink {
+        inner: Box<dyn PacketSink>,
+        drop_input: bool,
+    }
+    impl PacketSink for SlowSink {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.inner.send(data)
+        }
+        fn send_tracked(&mut self, data: &[u8]) -> std::io::Result<bool> {
+            if matches!(data.first().map(|b| b & 0x0F), Some(1 | 6)) {
+                std::thread::sleep(Duration::from_millis(20));
+                if self.drop_input {
+                    return Ok(false);
+                }
+            }
+            self.inner.send_tracked(data)
+        }
+    }
+    for drop_input in [false, true] {
+        let (client, server) = mem_pair();
+        let client = Link { sink: Box::new(SlowSink { inner: client.sink, drop_input }), source: client.source };
+        let console = console(server, |_, link| {
+            collect(link, Duration::from_secs(5), |p| {
+                p.iter().filter(|d| msg_of_safe(d).is_some_and(|m| m.r#type == Some(msg_type::DISCONNECT))).count() >= 3
+            });
+        });
+        let h = connect(client, params());
+        wait_for(&h, Duration::from_secs(5), |n| matches!(n, Notice::Connected { .. }));
+        let mut state = ControllerState {
+            left_x: 0.5,
+            captured_at: Some(Instant::now() - Duration::from_millis(40)),
+            ..Default::default()
+        };
+        state.buttons.insert(Button::CROSS);
+        h.set_pad(0, state.clone()); // state and history: two 20 ms submissions
+        h.set_pad(0, state); // unchanged or coalesced: not a second timing sample
+        h.set_pad(usize::MAX, ControllerState { captured_at: Some(Instant::now()), ..Default::default() });
+        h.disconnect(); // FIFO barrier: stats below include the pad commands
+        wait_terminal(&h, Duration::from_secs(5));
+        let stats = h.stats();
+        if drop_input {
+            assert_eq!(stats.input_capture_to_send_samples, 0);
+        } else {
+            assert_eq!(stats.input_capture_to_send_samples, 1);
+            assert!(stats.input_capture_to_send_p50_us >= 80_000, "{stats:?}");
+            assert_eq!(stats.input_capture_to_send_p50_us, stats.input_capture_to_send_p99_us);
+        }
+        h.join();
+        console.join().unwrap();
+    }
+}
+
+#[test]
 fn full_session_video_input_and_clean_shutdown() {
     let (client, server) = mem_pair();
     let console = console(server, |mut con, link| {

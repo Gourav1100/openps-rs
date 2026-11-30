@@ -202,10 +202,14 @@ pub struct StreamOptions {
     pub rcas_on: bool,
     #[serde(default = "default_true")]
     pub saturation_on: bool,
-    /// How generated frames are made: `"smooth"` (the default: interpolated, about one source frame of added latency, the
-    /// cleanest picture) or `"zero_latency"` (shown in the app as "Low latency": predicted forward, no added latency, more artifacts).
+    /// Presentation policy: `"smooth"` (interpolation), `"zero_latency"` (Balanced, deadline selection),
+    /// or `"low_latency"` (newest decoded picture, no generation or playout delay).
     #[serde(default = "default_frame_mode")]
     pub frame_mode: String,
+    #[serde(default)]
+    pub allow_tearing: bool,
+    #[serde(default = "default_gpu_frames")]
+    pub gpu_frames: u8,
     /// Shift the picture by camera rotation that the stick has commanded but the stream does not show yet. On by default: it
     /// learns the game's response and switches itself off when the stick does not explain the motion.
     #[serde(default = "default_camera_comp")]
@@ -248,7 +252,7 @@ pub struct StreamOptions {
 }
 
 /// The settings as this version of the app writes them.
-pub const SETTINGS_VERSION: u8 = 5;
+pub const SETTINGS_VERSION: u8 = 6;
 
 /// The upscaling multiples offered, as the setting writes them and as the factor they stand for ("1.33x" is exactly 4/3, so 1080p
 /// becomes 1440p).
@@ -326,6 +330,9 @@ fn default_display_fps() -> u16 {
 }
 fn default_frame_mode() -> String {
     "smooth".into()
+}
+fn default_gpu_frames() -> u8 {
+    2
 }
 fn default_saturation() -> u8 {
     100
@@ -405,11 +412,14 @@ impl StreamOptions {
                 self.engine.chars().take(16).collect::<String>()
             ));
         }
-        if !matches!(self.frame_mode.as_str(), "zero_latency" | "smooth") {
+        if !matches!(self.frame_mode.as_str(), "low_latency" | "zero_latency" | "smooth") {
             return Err(format!(
-                "unsupported frame mode {:?} (use zero_latency or smooth)",
+                "unsupported frame mode {:?} (use low_latency, zero_latency or smooth)",
                 self.frame_mode.chars().take(16).collect::<String>()
             ));
+        }
+        if !matches!(self.gpu_frames, 1 | 2) {
+            return Err(format!("unsupported GPU queue depth {} (use 1 or 2)", self.gpu_frames));
         }
         if !matches!(self.interpolator.as_str(), "builtin" | "metalfx" | "dynamic") {
             return Err(format!(
@@ -446,6 +456,8 @@ impl Default for StreamOptions {
             rcas_on: true,
             saturation_on: true,
             frame_mode: default_frame_mode(),
+            allow_tearing: false,
+            gpu_frames: default_gpu_frames(),
             camera_comp: default_camera_comp(),
             engine: default_engine(),
             interpolator: default_interpolator(),
@@ -515,6 +527,16 @@ mod tests {
             StreamOptions { sharpness: 50, ..Default::default() },
             "migrating twice changes nothing"
         );
+    }
+
+    #[test]
+    fn saved_manual_bitrates_remain_valid_after_migration() {
+        for bitrate in [2_000, 6_000, 10_000, 30_500] {
+            let options = StreamOptions { bitrate, settings_version: 5, ..Default::default() }.migrated();
+            assert_eq!(options.bitrate, bitrate);
+            assert_eq!(options.settings_version, SETTINGS_VERSION);
+            assert!(options.validate().is_ok());
+        }
     }
 
     #[test]
@@ -600,6 +622,11 @@ mod tests {
     fn stream_options_validation() {
         let ok = StreamOptions::default();
         assert!(ok.validate().is_ok());
+        for mode in ["low_latency", "zero_latency", "smooth"] {
+            for gpu_frames in [1, 2] {
+                assert!(StreamOptions { frame_mode: mode.into(), gpu_frames, ..ok.clone() }.validate().is_ok());
+            }
+        }
         for h in [360, 540, 720, 1080] {
             assert!(StreamOptions { height: h, width: h * 16 / 9, ..ok.clone() }.validate().is_ok(), "{h}");
         }
@@ -609,7 +636,10 @@ mod tests {
             StreamOptions { height: -720, ..ok.clone() },
             StreamOptions { fps: 45, ..ok.clone() },
             StreamOptions { fps: 0, ..ok.clone() },
+            StreamOptions { gpu_frames: 0, ..ok.clone() },
+            StreamOptions { gpu_frames: 3, ..ok.clone() },
             StreamOptions { bitrate: 5, ..ok.clone() },
+            StreamOptions { bitrate: 200_000, ..ok.clone() },
             StreamOptions { bitrate: i32::MAX, ..ok.clone() },
             StreamOptions { hevc: false, hdr: true, ..ok.clone() },
             StreamOptions { volume: 101, ..ok.clone() },
@@ -618,8 +648,8 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(StreamOptions { hevc: true, hdr: true, ..ok.clone() }.validate().is_ok());
-        for bitrate in [2_000, 30_500, 100_000] {
-            assert!(StreamOptions { bitrate, ..ok.clone() }.validate().is_ok());
+        for bitrate in [2_000, 15_000, 30_000, 30_500, 50_000, 100_000] {
+            assert!(StreamOptions { bitrate, ..ok.clone() }.validate().is_ok(), "{bitrate}");
         }
         assert!(StreamOptions { volume: 0, ..ok.clone() }.validate().is_ok());
         assert!(StreamOptions { volume: 100, ..ok.clone() }.validate().is_ok());

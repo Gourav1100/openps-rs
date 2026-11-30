@@ -3,11 +3,10 @@
 //!
 //! * **The decoder never waits for the GPU.** `submit` queues new pictures in a bounded mailbox and keeps at most one repeated picture as a
 //!   fallback for the display thread.
-//! * **Real frames are shown immediately.** In the default mode nothing is held back: the newest frame is advanced by how
-//!   late it already is (extrapolation), never delayed.
-//! * **At most two frames in flight** on the GPU, and the loop is paced by the display (`nextDrawable`).
+//! * **Presentation policy is explicit.** Low Latency takes the newest decoded picture, Balanced selects by deadline, and Smooth
+//!   preserves interpolation history and bounded playout.
+//! * **One or two GPU submissions in flight**, paced by `CAMetalDisplayLink` or a measured fallback.
 
-pub use openps_render::{now, requested_rate, effective_rate, effective_rate_with, settle_held_rate, Upscale, FrameMode, RenderSettings};
 use crate::camera::CameraComp;
 use crate::gpu::{upscale_target, Cmd, Gpu, Tex};
 use crate::ladder::RateLadder;
@@ -17,6 +16,11 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use openps_render::cadence::{CadenceEstimate, CadenceEstimator, CadenceState, PictureClass};
+use openps_render::latency::{DisplaySchedule, Samples};
+pub use openps_render::{
+    effective_rate, effective_rate_with, now, requested_rate, settle_held_rate, FrameMode, RenderSettings, Upscale,
+};
 use openps_video::vt::Frame;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -35,6 +39,8 @@ extern "C" {
 /// stream really delivers (a game that renders 45 frames a second at "2x" is shown at 90, not at twice the nominal 60).
 /// The rate the console is always asked to stream at.
 pub const STREAM_HZ: f64 = 60.0;
+/// How often the render loop reads the cadence estimate.
+const CADENCE_TICK: Duration = Duration::from_millis(20);
 
 /// One 30 Hz interval: a pending repeated picture is shown if no distinct picture arrives by this deadline.
 const DUPLICATE_DISPLAY_THRESHOLD: Duration = Duration::from_nanos(100_000_000 / 3);
@@ -130,16 +136,52 @@ pub struct RenderStats {
     pub metalfx_fallback: bool,
     /// The last picture was upscaled by FSR (EASU) instead of the MetalFX scaler.
     pub fsr_active: bool,
-    /// The display changes its refresh rate frame by frame (frames are paced by the display); otherwise a rate that does not divide the
-    /// refresh rate is paced by our own clock and may tear.
+    /// The display supports variable refresh. Fixed-refresh cadence remains synchronized unless tearing is explicitly enabled.
     pub variable_refresh: bool,
     /// The layer's current drawable count (2 windowed, 3 in full screen).
     pub drawables: usize,
+    /// Decode completion to first actual presentation of each source picture (p50/p95/p99, ms).
+    pub decode_present_ms: [f64; 3],
+    pub decode_present_samples: u64,
+    /// Source decode age for generated output at actual presentation (p50/p95/p99, ms).
+    pub generated_age_ms: [f64; 3],
+    pub stale_frames_dropped: u64,
+    pub missed_deadlines: u64,
+    pub display_link: bool,
+    pub render_lead_ms: f64,
+    pub optional_processing_skipped: bool,
+    /// Actual Metal presented timestamps may be unavailable on some composited paths.
+    pub presentation_estimates: u64,
+    /// Every picture the decoder delivered, per wall second (before repeat suppression or drops).
+    pub decoded_fps: f64,
+    /// Estimated distinct scene updates per source second, with bounds that count unknown pictures both ways.
+    pub scene_fps: f64,
+    pub scene_fps_low: f64,
+    pub scene_fps_high: f64,
+    pub scene_confidence: f64,
+    /// `measuring`, `estimated`, `static` or `uncertain`.
+    pub scene_state: &'static str,
+    /// Seconds since the scene estimate was last confident.
+    pub scene_estimate_age_s: f64,
+    /// Transport ids that never arrived, pictures that could not be classified, and stale/reordered ids, in the estimate window.
+    pub transport_lost: u64,
+    pub uncertain_frames: u64,
+    pub stale_ids: u64,
+    /// Generated pictures presented per second.
+    pub generated_fps: f64,
+    /// Generated phases MetalFX could not make (not the midpoint), drawn by the built-in interpolator; and the pair interval it was given.
+    pub metalfx_phase_fallbacks: u64,
+    pub metalfx_pair_ms: f64,
+    /// Responsive predictions past the cap (see `openps_render::prediction_alpha`), shown as the real frame instead.
+    pub predictions_capped: u64,
+    /// Source timing is inferred from transport ids (the stream carries no game timestamps).
+    pub timestamp_provenance: &'static str,
 }
 
 struct Pending {
     frame: Frame,
     arrived: f64,
+    decoded: f64,
 }
 
 struct DuplicateDisplay<T> {
@@ -206,7 +248,8 @@ struct Shared {
     gate: Mutex<DupGate>,
     /// Serializes new-frame arrivals with the display thread's periodic duplicate fallback.
     display: Mutex<DuplicateDisplay<Pending>>,
-    counts: Mutex<Counts>,
+    /// Every decoded picture's transport id and class, before any drop or repeat suppression.
+    cadence: Mutex<CadenceEstimator>,
     /// Milliseconds added to every picture's measured GPU time (a test and demo aid: it makes a light stream look like a heavy one, to see
     /// the adaptive frame rate work). Starts from `OPENPS_EXTRA_GPU_MS`; see [`MetalRenderer::set_extra_gpu_ms`].
     extra_gpu_ms: std::sync::atomic::AtomicU64,
@@ -230,6 +273,7 @@ fn enqueue_pending(shared: &Shared, mailbox: &mut VecDeque<Pending>, pending: Pe
     }
 }
 
+#[cfg(test)]
 fn next_display_frame<T>(mailbox: &mut VecDeque<T>, display: &mut DuplicateDisplay<T>, now: Instant) -> Option<T> {
     mailbox.pop_front().or_else(|| display.timer_tick(now))
 }
@@ -247,7 +291,7 @@ impl MetalRenderer {
             diag: Mutex::new(Diag::default()),
             gate: Mutex::new(DupGate { prev: vec![], rule: RepeatRule::default() }),
             display: Mutex::new(DuplicateDisplay::new(Instant::now())),
-            counts: Mutex::new(Counts::default()),
+            cadence: Mutex::new(CadenceEstimator::new(1.0 / STREAM_HZ)),
             extra_gpu_ms: std::sync::atomic::AtomicU64::new(
                 std::env::var("OPENPS_EXTRA_GPU_MS")
                     .ok()
@@ -298,23 +342,12 @@ impl MetalRenderer {
     /// Hand over a decoded frame. Never blocks; replaces an older frame that has not been drawn yet.
     pub fn submit(&self, frame: Frame) {
         let arrived = now();
+        let decoded = arrived - frame.decoded_at.elapsed().as_secs_f64();
         let t = Instant::now();
         let mut gate = lock(&self.shared.gate);
-        let (repeat, changed) = gate.check(&frame);
-        {
-            let mut c = lock(&self.shared.counts);
-            c.first.get_or_insert(t);
-            c.last = Some(t);
-            c.seen += 1;
-            c.new += u32::from(!repeat);
-            if !repeat {
-                c.new_times.push_back(t);
-                while c.new_times.len() > 64 || c.new_times.front().is_some_and(|x| t.duration_since(*x) > QUICK_WINDOW)
-                {
-                    c.new_times.pop_front();
-                }
-            }
-        }
+        let (class, changed) = gate.check(&frame);
+        let repeat = class == PictureClass::Repeat;
+        lock(&self.shared.cadence).observe(frame.source_id(), class, arrived);
         {
             let mut d = lock(&self.shared.diag);
             if let (Some(until), Some(t0)) = (d.until, d.started) {
@@ -327,7 +360,7 @@ impl MetalRenderer {
 
         let mut mailbox = lock(&self.shared.mailbox);
         let mut display = lock(&self.shared.display);
-        let pending = Pending { frame, arrived };
+        let pending = Pending { frame, arrived, decoded };
         if let Some(pending) = display.on_frame(pending, repeat, t) {
             enqueue_pending(&self.shared, &mut mailbox, pending);
         }
@@ -353,7 +386,7 @@ impl MetalRenderer {
         *gate = DupGate { prev: vec![], rule: RepeatRule::default() };
         lock(&self.shared.mailbox).clear();
         lock(&self.shared.display).reset(Instant::now());
-        *lock(&self.shared.counts) = Counts::default();
+        lock(&self.shared.cadence).reset();
         drop(gate);
         self.shared.wake.notify_one();
     }
@@ -585,13 +618,20 @@ const MAX_REPEATS_IN_A_ROW: usize = 3;
 
 impl RepeatRule {
     /// `changed` is the number of sample bytes that differ from the last kept picture (`usize::MAX` = unknown). True for a repeat.
+    #[cfg(test)]
     fn is_repeat(&mut self, changed: usize) -> bool {
+        self.classify(changed) == PictureClass::Repeat
+    }
+
+    /// How the picture compares. Only `Repeat` is held back from display; `Uncertain` is shown (display safety) but is not
+    /// evidence of a distinct scene update for the cadence estimate.
+    fn classify(&mut self, changed: usize) -> PictureClass {
         if changed == usize::MAX {
             self.run = 0;
-            return false;
+            return PictureClass::Uncertain;
         }
         if changed < GATE_BYTES {
-            return true; // identical: nothing was drawn, however long that goes on
+            return PictureClass::Repeat; // identical: nothing was drawn, however long that goes on
         }
         let typical = {
             let mut v = self.recent.clone();
@@ -602,9 +642,10 @@ impl RepeatRule {
             self.recent.len() >= 2 && typical >= REPEAT_MIN_TYPICAL && (changed as f64) < REPEAT_RATIO * typical as f64;
         if looks_like_a_copy && self.run < MAX_REPEATS_IN_A_ROW {
             self.run += 1;
-            return true;
+            return PictureClass::Repeat;
         }
-        // a new picture (also when the scene has gone quiet): it becomes the reference
+        // shown as a new picture (also when the scene has gone quiet): it becomes the reference. The anti-freeze escape is display safety,
+        // not proof that the game drew something new.
         if looks_like_a_copy {
             self.recent.clear();
         }
@@ -613,7 +654,11 @@ impl RepeatRule {
         if self.recent.len() > 5 {
             self.recent.remove(0);
         }
-        false
+        if looks_like_a_copy {
+            PictureClass::Uncertain
+        } else {
+            PictureClass::Distinct
+        }
     }
 }
 
@@ -657,47 +702,22 @@ impl DupGate {
         (out.len() == GATE_COLS * GATE_ROWS * 3).then_some(out)
     }
 
-    /// `(is_repeat, changed sample bytes)` for the next picture; the picture becomes the one compared against next unless it is a repeat.
-    fn check(&mut self, f: &Frame) -> (bool, usize) {
-        let Some(cur) = Self::sample(f) else { return (false, usize::MAX) };
+    /// `(class, changed sample bytes)` for the next picture; the picture becomes the one compared against next unless it is a repeat.
+    fn check(&mut self, f: &Frame) -> (PictureClass, usize) {
+        let Some(cur) = Self::sample(f) else { return (PictureClass::Uncertain, usize::MAX) };
         let n = if self.prev.len() == cur.len() {
             self.prev.iter().zip(&cur).filter(|(a, b)| a.abs_diff(**b) > GATE_LEVEL).count()
         } else {
             usize::MAX
         };
-        let repeat = self.rule.is_repeat(n);
-        if !repeat {
+        let class = self.rule.classify(n);
+        if class != PictureClass::Repeat {
             self.prev = cur;
         }
-        (repeat, n)
+        (class, n)
     }
 }
 
-/// Frames that arrived since the rate was last measured: how many, how many were new pictures, and when the first and the last came.
-#[derive(Default)]
-struct Counts {
-    seen: u32,
-    new: u32,
-    first: Option<Instant>,
-    last: Option<Instant>,
-    /// When the last accepted frames arrived (about the last half second), for a quick read of the rate.
-    new_times: std::collections::VecDeque<Instant>,
-}
-
-/// The rate the new pictures in `times` came at, if there are enough of them to say; `None` otherwise. Only looks at the last `window`.
-fn quick_rate(times: &std::collections::VecDeque<Instant>, now: Instant, window: Duration) -> Option<f64> {
-    let recent: Vec<&Instant> = times.iter().filter(|t| now.duration_since(**t) <= window).collect();
-    if recent.len() < QUICK_MIN {
-        return None;
-    }
-    let span = recent.last()?.duration_since(**recent.first()?).as_secs_f64();
-    let rate = (recent.len() - 1) as f64 / span;
-    (span > 0.025 && rate >= QUICK_MIN_RATE).then_some(rate)
-}
-
-const QUICK_MIN: usize = 3;
-const QUICK_MIN_RATE: f64 = 15.0;
-const QUICK_WINDOW: Duration = Duration::from_millis(500);
 /// How long Dynamic leaves MetalFX aside the first time the GPU cannot keep up with it, and the longest (the time doubles each time).
 const FX_REST_MIN: Duration = Duration::from_secs(30);
 const FX_REST_MAX: Duration = Duration::from_secs(300);
@@ -744,6 +764,15 @@ impl Pacing {
     }
 }
 
+#[derive(Default)]
+struct PresentationAges {
+    real: Samples,
+    generated: Samples,
+    real_count: u64,
+    estimates: u64,
+    last_source: Option<u16>,
+}
+
 extern "C" {
     fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
 }
@@ -775,8 +804,7 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
     layer.setMaximumDrawableCount(2);
     layer.setDisplaySyncEnabled(true);
     layer.setOpaque(true);
-    // This thread has no run loop, so Core Animation would never commit the changes above (the layer would stay in its default,
-    // unconfigured state and show nothing). Flush the implicit transaction ourselves.
+    // Commit setup before either scheduler starts; the fallback does not pump a run loop.
     objc2_quartz_core::CATransaction::flush();
     let _ = init.send(Ok(Retained::into_raw(layer.clone()) as usize));
 
@@ -786,6 +814,8 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
     let mut cur_id: Option<u16> = None;
     let mut prev_id: Option<u16> = None;
     let mut cur_arrived = 0.0;
+    let mut cur_decoded = 0.0;
+    let mut prev_decoded = 0.0;
     let mut first_shown = true;
     let mut awaiting: Option<(Cmd, f64, f64, Option<usize>)> = None;
     let mut last_gpu_err_log = 0.0f64;
@@ -795,14 +825,22 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
     // The rate the stream really delivers, held steady: it only changes when the measurement has stayed more than 6 % away for a second,
     // so the target rate does not wander with every frame the game drops.
     let (mut src_locked, mut src_off_since) = (0.0f64, None::<Instant>);
-    // The rate the game renders (distinct pictures per second, counted as they arrive), smoothed.
-    let (mut content_ema, mut repeat_share) = (0.0f64, 0.0f64);
-    // Display sync is switched off only for a rate the display cannot hold evenly, and not flapped back and forth.
-    let (mut free_running, mut free_since) = (false, None::<Instant>);
+    // The cadence estimate, refreshed every `CADENCE_TICK`.
+    let (mut cadence, mut last_cadence, mut first_estimate) = (CadenceEstimate::default(), Instant::now(), true);
+    // Real pictures ingested and generated pictures presented, sampled once a second for rates.
+    let mut rate_sample = (Instant::now(), 0u64, 0u64);
+    // Presentation timing is tracked separately from GPU execution.
     let mut pacing = Pacing { last: None, intervals: VecDeque::new() };
     // Average hand-over-to-display time, written by Metal's presented callback (it holds nothing, so it cannot starve the drawable pool).
     let latency_bits = Arc::new(std::sync::atomic::AtomicU64::new(0f64.to_bits()));
     let shown = Arc::new(Mutex::new(Shown::default()));
+    let ages = Arc::new(Mutex::new(PresentationAges::default()));
+    let mut cpu_times = Samples::default();
+    let mut gpu_times = Samples::default();
+    let mut slots = DisplaySchedule::default();
+    let mut last_mode = None;
+    let mut stale_frames_dropped = 0u64;
+    let mut missed_deadlines = 0u64;
     let (mut vrr, mut last_vrr_check) = (crate::display_is_variable(), Instant::now());
     let mut next_present = 0.0f64;
     let (mut gpu_ms, mut wait_ms) = (0.0f64, 0.0f64);
@@ -818,10 +856,8 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
     let mut next_due: Option<Instant> = None;
     let mut s = RenderStats::default();
 
-    while !shared.stop.load(Ordering::Relaxed) {
-        // Every iteration gets its own autorelease pool. This thread has no run loop to drain one, and without it the
-        // drawables, command buffers and textures it receives are never released (an unpresented drawable would even
-        // exhaust the layer's two-drawable limit).
+    let mut render = |update: Option<&objc2_quartz_core::CAMetalDisplayLinkUpdate>| {
+        // A per-frame pool also covers the fallback, which has no run loop to drain its drawables and command buffers.
         objc2::rc::autoreleasepool(|_| {
             if shared.reset.swap(false, Ordering::Relaxed) {
                 tl.reset();
@@ -831,58 +867,59 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 awaiting = None;
                 gpu.reset_stream();
                 src_locked = 0.0;
+                first_estimate = true;
+                cadence = CadenceEstimate::default();
+                *lock(&ages) = PresentationAges::default();
             }
             let settings = *lock(&shared.settings);
-            tl.set_buffer(settings.jitter_buffer && settings.mode == FrameMode::Smooth);
-            // The rate the game renders: distinct pictures per second, in whatever order and rhythm they arrive (the stream's own rate and
-            // the setting are only the starting guess until a second of frames has been seen). A mostly still picture (a menu) has too few
-            // changes to say anything: the last good value is kept.
-            if src_locked <= 0.0 {
-                (src_locked, src_off_since, content_ema) = (STREAM_HZ, None, 0.0);
+            if last_mode != Some(settings.mode) {
+                tl.reset();
+                cam.reset();
+                gpu.reset_stream();
+                cur_id = None;
+                prev_id = None;
+                awaiting = None;
+                slots = DisplaySchedule::default();
+                next_present = 0.0;
+                last_mode = Some(settings.mode);
             }
-            // The window is measured over the time the frames actually took to arrive (not over wall time: a stream that has only just
-            // started, or paused, must not read as a slow one).
-            let window_ready = lock(&shared.counts).first.is_some_and(|t| t.elapsed() >= Duration::from_secs(1));
-            if window_ready {
-                let c = std::mem::take(&mut *lock(&shared.counts));
-                let (seen_count, content_count) = (c.seen, c.new);
-                if seen_count >= 8 && tl.stats().frames >= 30 {
-                    let share = f64::from(content_count) / f64::from(seen_count);
-                    repeat_share = 1.0 - share;
-                    if share >= 0.2 {
-                        // The share of arriving frames that were new pictures, times the stream's own rate. The share does not depend on when
-                        // the frames came (a burst when the stream starts, or after a stall, cannot distort it) and the stream's rate is the
-                        // timeline's estimate from the frame ids, which is built to ignore bursts and jitter.
-                        let rate = (share / tl.interval()).clamp(5.0, STREAM_HZ);
-                        let first = content_ema <= 0.0;
-                        content_ema = if first { rate } else { 0.5 * content_ema + 0.5 * rate };
-                        if first {
-                            src_locked = content_ema.round(); // the first measurement replaces the guess at once
-                        } else if (content_ema / src_locked - 1.0).abs() > 0.06 {
-                            match src_off_since {
-                                None => src_off_since = Some(Instant::now()),
-                                Some(t) if t.elapsed() > Duration::from_millis(1500) => {
-                                    src_locked = content_ema.round();
-                                    src_off_since = None;
-                                }
-                                _ => {}
+            let low_latency = settings.mode == FrameMode::LowLatency;
+            let linked = update.is_some();
+            tl.set_buffer(settings.jitter_buffer && settings.mode == FrameMode::Smooth);
+            // The rate the game renders: distinct scene updates per source second (see `openps_render::cadence`), observed for every decoded
+            // picture before any drop. Only a confident estimate moves the locked rate; a static or uncertain window keeps the last one.
+            if src_locked <= 0.0 {
+                (src_locked, src_off_since) = (STREAM_HZ, None);
+            }
+            if last_cadence.elapsed() >= CADENCE_TICK {
+                last_cadence = Instant::now();
+                cadence = lock(&shared.cadence).estimate();
+                if cadence.state == CadenceState::Estimated && cadence.fps >= 5.0 {
+                    let rate = cadence.fps.min(STREAM_HZ);
+                    if first_estimate {
+                        first_estimate = false;
+                        src_locked = rate.round(); // the first confident estimate replaces the guess at once
+                    } else if (rate / src_locked - 1.0).abs() > 0.06 {
+                        match src_off_since {
+                            None => src_off_since = Some(Instant::now()),
+                            Some(t) if t.elapsed() > Duration::from_millis(1500) => {
+                                src_locked = rate.round();
+                                src_off_since = None;
                             }
-                        } else {
-                            src_off_since = None;
+                            _ => {}
                         }
+                    } else {
+                        src_off_since = None;
                     }
                 }
-            }
-            // The rate goes up at once and comes down slowly: a game that has been loading (a few pictures a second) and starts to render
-            // again would otherwise be held at the low rate for seconds, the loop would run slower than the pictures arrive and real
-            // pictures would be dropped. Coming down late costs nothing: a few extra generated frames.
-            if let Some(q) = quick_rate(&lock(&shared.counts).new_times, Instant::now(), QUICK_WINDOW) {
-                // the console is asked for 60 and sends no more: a reading above that is arrival jitter
-                let q = q.min(STREAM_HZ);
-                if q > src_locked * 1.12 {
-                    src_locked = q.round();
-                    content_ema = content_ema.max(q);
-                    src_off_since = None;
+                // The rate goes up at once and comes down slowly: a game that has been loading and starts to render again would otherwise
+                // be held at the low rate and real pictures would be dropped. The rise is read on source time, so a burst of arrivals
+                // cannot fabricate it.
+                if let Some(q) = cadence.rising_fps.map(|q| q.min(STREAM_HZ)) {
+                    if q > src_locked * 1.2 {
+                        src_locked = q.round();
+                        src_off_since = None;
+                    }
                 }
             }
             let src_fps = src_locked;
@@ -896,12 +933,25 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
             let asked_hz = if refresh >= 1.0 && !uncapped { f64::from(asked).min(refresh) } else { f64::from(asked) };
             let held = if settings.adaptive { ladder.apply(asked) } else { asked };
             let held = settle_held_rate(held, src_fps, refresh, vrr);
-            let (eff_hz, vsyncs, capped) = effective_rate_with(held, refresh, uncapped);
+            let (eff_hz, vsyncs, _) = effective_rate_with(held, refresh, uncapped);
             // frames are only generated up to the rate that was selected (and the display can show): at or below the source rate each
             // real frame is simply shown as it arrives
             let wants_more = eff_hz > src_fps * 1.1;
-            let generating = wants_more && (eff_hz > src_fps * 1.1 || settings.mode == FrameMode::Smooth);
+            let generating = wants_more && !low_latency;
             let ticking = generating || settings.camera;
+            let lead = Samples::render_lead(&cpu_times, &gpu_times, 1.0 / eff_hz.max(1.0));
+            if let Some(update) = update {
+                let slot_hz = if ticking { eff_hz } else { eff_hz.max(30.0).min(refresh.max(30.0)) };
+                if !slots.due(update.targetPresentationTimestamp(), slot_hz) {
+                    return;
+                }
+                if unsafe { CACurrentMediaTime() } >= update.targetTimestamp() {
+                    missed_deadlines += 1;
+                    return;
+                }
+            }
+            let skip_optional = settings.mode != FrameMode::Smooth
+                && gpu_times.percentiles()[1] + cpu_times.percentiles()[1] > 0.8 / eff_hz.max(1.0);
             gpu.sharpness = settings.sharpness;
             let cfg = (
                 settings.upscale,
@@ -920,10 +970,10 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 ladder.reset(); // what the GPU can hold is found out again
                 (fx_rest_until, fx_rest) = (None, Duration::ZERO);
             }
-            gpu.linear_upscale = settings.linear_light && !finish_off;
-            gpu.rcas = if finish_off { 0.0 } else { settings.rcas };
-            gpu.saturation = settings.saturation;
-            gpu.immersion = settings.immersion;
+            gpu.linear_upscale = settings.linear_light && !finish_off && !skip_optional;
+            gpu.rcas = if finish_off || skip_optional { 0.0 } else { settings.rcas };
+            gpu.saturation = if skip_optional { 1.0 } else { settings.saturation };
+            gpu.immersion = settings.immersion && !skip_optional;
             // MetalFX makes every generated frame at any rate; only Dynamic sets it aside (for a while) when the GPU cannot keep up
             if !settings.fx_fallback || fx_rest_until.is_some_and(|t| Instant::now() >= t) {
                 fx_rest_until = None;
@@ -944,30 +994,39 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 next_due = None;
             }
             if !ticking {
-                let mut m = lock(&shared.mailbox);
-                let timeout = if lock(&shared.display).duplicate_frame.is_some() {
-                    DISPLAY_TIMER_INTERVAL
+                if linked {
+                    if lock(&shared.mailbox).is_empty() && !lock(&shared.display).duplicate_is_due(Instant::now()) {
+                        return;
+                    }
                 } else {
-                    Duration::from_millis(100)
-                };
-                if m.is_empty() {
-                    m = shared.wake.wait_timeout(m, timeout).unwrap_or_else(PoisonError::into_inner).0;
-                }
-                let waiting = !m.is_empty() && !take_ok;
-                drop(m);
-                if waiting {
-                    let left = next_due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
-                    std::thread::sleep(left.min(Duration::from_millis(2)));
-                    return;
-                }
-                let mailbox = lock(&shared.mailbox);
-                let display = lock(&shared.display);
-                let has_frame = !mailbox.is_empty();
-                let duplicate_due = display.duplicate_is_due(Instant::now());
-                if !has_frame && !duplicate_due {
-                    return;
+                    let mut m = lock(&shared.mailbox);
+                    let timeout = if lock(&shared.display).duplicate_frame.is_some() {
+                        DISPLAY_TIMER_INTERVAL
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    if m.is_empty() {
+                        m = shared.wake.wait_timeout(m, timeout).unwrap_or_else(PoisonError::into_inner).0;
+                    }
+                    let waiting = !m.is_empty() && !take_ok;
+                    drop(m);
+                    if waiting {
+                        let left = next_due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
+                        std::thread::sleep(left.min(Duration::from_millis(2)));
+                        return;
+                    }
+                    let mailbox = lock(&shared.mailbox);
+                    let display = lock(&shared.display);
+                    let has_frame = !mailbox.is_empty();
+                    let duplicate_due = display.duplicate_is_due(Instant::now());
+                    if !has_frame && !duplicate_due {
+                        return;
+                    }
                 }
             } else if lock(&shared.mailbox).is_empty() && cur_id.is_none() {
+                if linked {
+                    return;
+                }
                 let m = lock(&shared.mailbox);
                 let _ = shared.wake.wait_timeout(m, Duration::from_millis(50));
                 return;
@@ -996,6 +1055,7 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                     let dt = (c.GPUEndTime() - c.GPUStartTime()) * 1e3
                         + f64::from_bits(shared.extra_gpu_ms.load(Ordering::Relaxed));
                     if dt.is_finite() && dt >= 0.0 {
+                        gpu_times.push((c.GPUEndTime() - c.GPUStartTime()).max(0.0));
                         gpu_ms += (dt - gpu_ms) * 0.1;
                         if settings.adaptive {
                             // the adaptive frame rate: when the pictures keep the GPU busy for most of the time between two displayed ones,
@@ -1040,8 +1100,13 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                     }
                 }
             }
-            if inflight.len() >= 3 {
-                std::thread::sleep(Duration::from_micros(300));
+            let inflight_limit = usize::from(settings.gpu_frames.clamp(1, 2));
+            if inflight.len() >= inflight_limit {
+                if !linked {
+                    std::thread::sleep(Duration::from_micros(300));
+                } else {
+                    missed_deadlines += 1;
+                }
                 return;
             }
 
@@ -1071,13 +1136,18 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 }
             }
             // Exact-rate pacing (see `effective_rate`): wake shortly before this frame's moment, and ask for it to appear then.
-            let t_present = if capped && ticking {
+            let t_present = if let Some(update) = update {
+                Some(update.targetPresentationTimestamp())
+            } else if ticking {
                 let interval = 1.0 / eff_hz;
                 let mt = unsafe { CACurrentMediaTime() };
                 if next_present < mt - interval || next_present > mt + 4.0 * interval {
+                    if next_present > 0.0 && next_present < mt - interval {
+                        missed_deadlines += ((mt - next_present) / interval).floor() as u64;
+                    }
                     next_present = mt + interval; // first frame, or fell behind: start a fresh schedule
                 }
-                let wake = next_present - 0.0035;
+                let wake = next_present - lead;
                 if wake > mt {
                     std::thread::sleep(Duration::from_secs_f64(wake - mt));
                 }
@@ -1086,23 +1156,11 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 next_present = 0.0;
                 None
             };
-            // With variable refresh the display follows the scheduled present times. Without it, a rate that does not divide the refresh
-            // rate is paced by our own clock instead of the display's when windowed: frames may tear, but their spacing is even.
             if last_vrr_check.elapsed() > Duration::from_secs(1) {
                 vrr = crate::display_is_variable();
                 last_vrr_check = Instant::now();
             }
-            // Full screen goes straight to the display, which holds a frame handed over "now" for several refreshes (measured: 19.9 ms against
-            // 13.1 ms scheduled for a refresh), so there the display's own timing is used; the compositor in a window is what makes free
-            // running quicker.
-            let want_free =
-                capped && ticking && !vrr && !crate::fullscreen() && std::env::var_os("OPENPS_VSYNC").is_none();
-            if want_free == free_running {
-                free_since = None;
-            } else if free_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) {
-                free_running = want_free; // only a change that has lasted a second counts: flipping the sync mode back and forth flickers
-                free_since = None;
-            }
+            let free_running = settings.allow_tearing && !linked;
             if layer.displaySyncEnabled() == free_running {
                 layer.setDisplaySyncEnabled(!free_running);
             }
@@ -1110,7 +1168,14 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
             if layer.maximumDrawableCount() != want_drawables {
                 layer.setMaximumDrawableCount(want_drawables);
             }
-            let Some(drawable) = layer.nextDrawable() else { return };
+            let drawable = match update {
+                Some(update) => update.drawable(),
+                None => {
+                    let Some(drawable) = layer.nextDrawable() else { return };
+                    drawable
+                }
+            };
+            let prepare_started = Instant::now();
             let drawable_tex = ProtocolObject::from_retained(drawable.texture());
             let Some(cmd) = gpu.command_buffer() else {
                 bump_errors(&shared);
@@ -1126,7 +1191,9 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
             let next_frame = if take_ok {
                 let mut mailbox = lock(&shared.mailbox);
                 let mut display = lock(&shared.display);
-                next_display_frame(&mut mailbox, &mut display, Instant::now())
+                let (frame, dropped) = settings.mode.select(&mut mailbox, t_now, |p| p.arrived);
+                stale_frames_dropped += dropped as u64;
+                frame.or_else(|| display.timer_tick(Instant::now()))
             } else {
                 None
             };
@@ -1141,7 +1208,20 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 if let Some(tex) = copy_in(&gpu, &cmd, &mut ring, &p.frame) {
                     let id = p.frame.source_id();
                     if tl.on_frame(id, p.arrived) {
-                        let motion = ticking || settings.camera;
+                        if cur_id.is_some_and(|previous| {
+                            openps_render::motion_history_gap(
+                                id.wrapping_sub(previous),
+                                p.arrived - cur_arrived,
+                                src_fps,
+                            )
+                        }) {
+                            gpu.reset_stream();
+                            cam.reset();
+                            prev_id = None;
+                            cur_id = None;
+                            awaiting = None;
+                        }
+                        let motion = (generating || settings.camera) && !skip_optional;
                         // what the stick says the camera did between the last picture and this one: a starting point for the motion search
                         let prior = cur_id
                             .and_then(|c| Some((tl.content_time(c)?, tl.content_time(id)?)))
@@ -1150,10 +1230,18 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                         if motion {
                             gpu.set_input_prior(prior);
                         }
+                        // the pair's real content interval (a 30 fps game's pair is 1/30 s), for MetalFX's delta time
+                        let pair_dt = cur_id
+                            .and_then(|c| Some(tl.content_time(id)? - tl.content_time(c)?))
+                            .filter(|d| *d > 0.0)
+                            .unwrap_or(1.0 / src_fps.max(1.0));
+                        gpu.fx_pair_dt = pair_dt.clamp(1.0 / 240.0, 0.5) as f32;
                         if gpu.ingest(&cmd, tex, motion).is_ok() {
                             prev_id = cur_id;
+                            prev_decoded = cur_decoded;
                             cur_id = Some(id);
                             cur_arrived = p.arrived;
+                            cur_decoded = p.decoded;
                             got_new = true;
                             s.real_frames += 1;
                             if let (Some(pid), true) = (prev_id, awaiting.is_none() && motion) {
@@ -1174,22 +1262,45 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
             let (dw, dh) = (drawable_tex.width(), drawable_tex.height());
             s.drawable_size = (dw, dh);
             let src = gpu_cur_size(&gpu);
-            let out = settings.upscale.target_height(src.1).and_then(|h| upscale_target(src, (dw, dh), h));
+            let out = (!skip_optional)
+                .then(|| settings.upscale.target_height(src.1))
+                .flatten()
+                .and_then(|h| upscale_target(src, (dw, dh), h));
             let (alpha, extra, tex_res) = match settings.mode {
                 FrameMode::Smooth => {
                     let beta = prev_id.map_or(1.0, |p| tl.interp_beta(t_now, p));
                     (beta, (0.0, 0.0), gpu.compose_interp(&cmd, beta, None))
                 }
-                FrameMode::ZeroLatency => {
+                FrameMode::ZeroLatency | FrameMode::LowLatency => {
                     // the motion field spans `gap` source intervals when frames were dropped on the way: scale it back to one
                     let gap = prev_id.map_or(1, |p| i32::from(id.wrapping_sub(p) as i16).clamp(1, 8)) as f32;
-                    let alpha = if generating { tl.alpha(t_now) / gap } else { 0.0 };
+                    let alpha = if generating && !skip_optional {
+                        let ahead = tl.alpha(t_now);
+                        let capped = openps_render::prediction_alpha(ahead, f64::from(ahead) * tl.interval(), cadence.confidence);
+                        s.predictions_capped += u64::from(capped == 0.0 && ahead > 0.0);
+                        capped / gap
+                    } else {
+                        0.0
+                    };
                     let mut extra = (0.0f32, 0.0f32);
-                    camera_extra(&cam, &tl, id, t_now, alpha, src, settings.camera, &mut extra, &mut s);
+                    camera_extra(
+                        &cam,
+                        &tl,
+                        id,
+                        t_now,
+                        alpha,
+                        src,
+                        settings.camera && !skip_optional,
+                        &mut extra,
+                        &mut s,
+                    );
                     (alpha, extra, gpu.compose(&cmd, alpha, None, extra))
                 }
             };
             let _ = (alpha, extra);
+            let interpolating = settings.mode == FrameMode::Smooth && alpha > 0.001 && alpha < 0.999;
+            let uses_previous = settings.mode == FrameMode::Smooth && alpha < 0.999 && prev_id.is_some();
+            let displayed_source = if uses_previous { prev_id.unwrap_or(id) } else { id };
             // the upscaling is a step of its own (MetalFX or FSR), inside this command buffer
             let tex_res = tex_res.and_then(|(t, _)| gpu.upscale(&cmd, t, out));
             let Ok((tex, upscaled)) = tex_res else {
@@ -1197,18 +1308,20 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 return;
             };
             // without the upscaler the sharpness setting works as an unsharp mask on the final picture (50 % = untouched)
-            gpu.sharpen = if upscaled { 0.0 } else { (settings.sharpness - 0.5) * 1.0 };
+            gpu.sharpen = if upscaled || skip_optional { 0.0 } else { (settings.sharpness - 0.5) * 1.0 };
             if gpu.present(&cmd, &tex, &drawable_tex).is_err() {
                 bump_errors(&shared);
                 return;
             }
             let mtl_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
-            if let Some(tp) = t_present {
+            cpu_times.push(prepare_started.elapsed().as_secs_f64());
+            if let Some(update) = update {
+                if unsafe { CACurrentMediaTime() } >= update.targetTimestamp() {
+                    missed_deadlines += 1;
+                }
+            } else if let Some(tp) = t_present {
                 if free_running {
-                    // not tied to the display's refresh: hand the frame over at its own moment (the GPU needs about `gpu_ms` first)
-                    // (the measured GPU time includes waiting for the display when frames queue, so it is not trusted past a few ms: it would
-                    // push the hand-over earlier, queue more frames, and measure even longer)
-                    let lead = (0.8 + gpu_ms.min(2.5)) / 1e3;
+                    // Explicit tearing uses the measured fallback lead, never the display-link presentation path.
                     wait_until(tp - lead);
                     cmd.presentDrawable(mtl_drawable);
                 } else {
@@ -1222,7 +1335,10 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 cmd.presentDrawable(mtl_drawable);
             }
             {
-                let (bits, t_commit, shown) = (latency_bits.clone(), unsafe { CACurrentMediaTime() }, shown.clone());
+                let (bits, t_commit, shown, ages) =
+                    (latency_bits.clone(), unsafe { CACurrentMediaTime() }, shown.clone(), ages.clone());
+                let source_at = if uses_previous { prev_decoded } else { cur_decoded };
+                let callback_now = now();
                 let block = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
                     let shown_at = unsafe { d.as_ref().presentedTime() };
                     let ms = (shown_at - t_commit) * 1e3;
@@ -1230,6 +1346,17 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                     // this callback runs, which follows the refresh it was shown on, stands in, so the pacing numbers are never empty
                     let at = if shown_at > 0.0 { shown_at } else { unsafe { CACurrentMediaTime() } };
                     lock(&shown).push(at);
+                    let age_ms = (callback_now + (at - t_commit) - source_at).max(0.0) * 1e3;
+                    let mut a = lock(&ages);
+                    if shown_at <= 0.0 {
+                        a.estimates += 1;
+                    } else if !interpolating && a.last_source != Some(displayed_source) {
+                        a.real.push(age_ms);
+                        a.real_count += 1;
+                        a.last_source = Some(displayed_source);
+                    } else {
+                        a.generated.push(age_ms);
+                    }
                     if shown_at > 0.0 && ms.is_finite() && (0.0..500.0).contains(&ms) {
                         let old = f64::from_bits(bits.load(Ordering::Relaxed));
                         bits.store((old + (ms - old) * 0.05).to_bits(), Ordering::Relaxed);
@@ -1239,6 +1366,11 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 unsafe { mtl_drawable.addPresentedHandler(&*block as *const _ as *mut _) };
             }
             cmd.commit();
+            if linked {
+                // CAMetalDisplayLink requires drawable.present(), not timed command-buffer presentation.
+                cmd.waitUntilScheduled();
+                mtl_drawable.present();
+            }
             inflight.push_back(cmd);
 
             pacing.tick();
@@ -1255,10 +1387,26 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 let t = tl.stats();
                 let (mean, sd, max) = pacing.summary();
                 s.source_fps = 1.0 / t.interval;
-                s.processed_fps = content_ema;
+                let dt = rate_sample.0.elapsed().as_secs_f64();
+                if dt >= 1.0 {
+                    s.processed_fps = (s.real_frames - rate_sample.1) as f64 / dt;
+                    s.generated_fps = (s.generated - rate_sample.2) as f64 / dt;
+                    rate_sample = (Instant::now(), s.real_frames, s.generated);
+                }
                 s.content_fps = src_locked;
                 s.target_hz = eff_hz;
-                s.repeat_share = repeat_share;
+                s.repeat_share = cadence.repeat_ratio;
+                s.decoded_fps = cadence.decoded_fps;
+                s.scene_fps = cadence.fps;
+                s.scene_fps_low = cadence.fps_low;
+                s.scene_fps_high = cadence.fps_high;
+                s.scene_confidence = cadence.confidence;
+                s.scene_state = cadence.state.as_str();
+                s.scene_estimate_age_s = cadence.estimate_age_s;
+                s.transport_lost = cadence.lost;
+                s.uncertain_frames = cadence.uncertain;
+                s.stale_ids = cadence.stale_ids;
+                s.timestamp_provenance = "inferred";
                 s.present_interval_ms = mean;
                 s.present_jitter_ms = sd;
                 s.present_max_ms = max;
@@ -1280,6 +1428,8 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 s.metalfx_active = gpu.fx_active();
                 s.metalfx_available = gpu.fx_available;
                 s.metalfx_fallback = fx_rest_until.is_some();
+                s.metalfx_phase_fallbacks = gpu.fx_phase_fallbacks;
+                s.metalfx_pair_ms = f64::from(gpu.fx_pair_dt) * 1e3;
                 s.fsr_active = gpu.fsr_active();
                 s.finish_pass = gpu.finish_pass_active();
                 s.linear_active = gpu.linear_active();
@@ -1299,6 +1449,17 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 s.settings = settings;
                 s.variable_refresh = vrr;
                 s.drawables = layer.maximumDrawableCount();
+                let a = lock(&ages);
+                s.decode_present_ms = a.real.percentiles();
+                s.decode_present_samples = a.real_count;
+                s.generated_age_ms = a.generated.percentiles();
+                s.presentation_estimates = a.estimates;
+                drop(a);
+                s.stale_frames_dropped = stale_frames_dropped;
+                s.missed_deadlines = missed_deadlines + slots.missed;
+                s.display_link = linked;
+                s.render_lead_ms = lead * 1e3;
+                s.optional_processing_skipped = skip_optional;
                 if let Some(e) = cam.estimate() {
                     s.camera_lag_ms = e.lag * 1e3;
                     s.camera_explained = e.explained;
@@ -1310,6 +1471,17 @@ fn run(shared: Arc<Shared>, look: SharedLook, init: std::sync::mpsc::Sender<Resu
                 out.errors = errors;
             }
         });
+    };
+    while !shared.stop.load(Ordering::Relaxed) {
+        let linked = crate::display_link::drive(
+            &layer,
+            &shared.stop,
+            || !headless.load(Ordering::Relaxed) && !lock(&shared.settings).allow_tearing,
+            |update| render(Some(update)),
+        );
+        if !linked {
+            render(None);
+        }
     }
     // drain so nothing outlives the device
     while let Some(c) = inflight.pop_front() {
@@ -1369,8 +1541,8 @@ fn camera_extra(
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_rate, next_display_frame, quick_rate, requested_rate, DuplicateDisplay, RenderSettings, RepeatRule,
-        DISPLAY_TIMER_INTERVAL, DUPLICATE_DISPLAY_THRESHOLD, MAX_REPEATS_IN_A_ROW, QUICK_WINDOW,
+        effective_rate, next_display_frame, requested_rate, DuplicateDisplay, PictureClass, RenderSettings, RepeatRule,
+        DISPLAY_TIMER_INTERVAL, DUPLICATE_DISPLAY_THRESHOLD, MAX_REPEATS_IN_A_ROW,
     };
     use std::time::{Duration, Instant};
 
@@ -1437,40 +1609,6 @@ mod tests {
         assert_eq!(display.last_timestamp, shown_at);
     }
 
-    #[test]
-    fn the_quick_rate_reads_the_last_half_second_and_needs_enough_pictures() {
-        let now = Instant::now();
-        let at = |ms: u64| now - Duration::from_millis(ms);
-        // About 60 pictures a second over the last 160 ms; keep every timestamp at or before `now`.
-        let t: std::collections::VecDeque<Instant> = (0..10).map(|i| at(160 - i * 17)).collect();
-        let q = quick_rate(&t, now, QUICK_WINDOW).unwrap();
-        assert!((q - 59.0).abs() < 4.0, "{q}");
-        // a loading screen: a picture every 100 ms is too few to say anything quickly
-        let slow: std::collections::VecDeque<Instant> = (0..5).map(|i| at(450 - i * 100)).collect();
-        assert_eq!(quick_rate(&slow, now, QUICK_WINDOW), None);
-        // pictures that are older than the window do not count
-        let old: std::collections::VecDeque<Instant> = (0..20).map(|i| at(900 + i * 17)).collect();
-        assert_eq!(quick_rate(&old, now, QUICK_WINDOW), None);
-    }
-
-    #[test]
-    fn the_quick_rate_detects_a_rising_source_rate_with_five_pictures() {
-        let now = Instant::now();
-        let times: std::collections::VecDeque<Instant> =
-            (0..5).map(|i| now - Duration::from_millis(68 - i * 17)).collect();
-        let rate = quick_rate(&times, now, QUICK_WINDOW).unwrap();
-        assert!((rate - 59.0).abs() < 4.0, "{rate}");
-    }
-
-    #[test]
-    fn the_quick_rate_can_raise_pacing_after_three_fast_pictures() {
-        let now = Instant::now();
-        let times: std::collections::VecDeque<Instant> =
-            (0..3).map(|i| now - Duration::from_millis(34 - i * 17)).collect();
-        let rate = quick_rate(&times, now, QUICK_WINDOW).unwrap();
-        assert!((rate - 59.0).abs() < 4.0, "{rate}");
-    }
-
     /// A recording from a real console (a game at about 30 fps in a 60 fps stream): the changed-byte count of every frame, as the
     /// diagnostic wrote it. The pictures alternate: a new one, then its re-encoded copy.
     #[test]
@@ -1504,7 +1642,7 @@ mod tests {
         assert!(r.is_repeat(40));
         assert!(!r.is_repeat(300), "a quiet new picture");
         assert!(!r.is_repeat(5_000));
-        assert!(!r.is_repeat(usize::MAX), "unknown is not a repeat");
+        assert_eq!(r.classify(usize::MAX), PictureClass::Uncertain, "unknown is shown but is not a distinct update");
         // too little to compare against: a still scene, or the first frames
         let mut still = RepeatRule::default();
         for d in [20, 25, 22, 18, 24, 30] {
@@ -1540,6 +1678,18 @@ mod tests {
             copies += usize::from(r.is_repeat(if i % 2 == 0 { 400 } else { 20 }));
         }
         assert!(copies >= 15, "copies are found again at the new level: {copies}");
+    }
+
+    /// The anti-freeze escape shows a copy-like picture, but must not count it as a scene update.
+    #[test]
+    fn a_forced_copy_is_shown_but_classified_uncertain() {
+        let mut r = RepeatRule::default();
+        for d in [5_000, 4_800, 5_200, 5_100, 4_900] {
+            assert_eq!(r.classify(d), PictureClass::Distinct);
+        }
+        let run: Vec<PictureClass> = (0..=MAX_REPEATS_IN_A_ROW).map(|_| r.classify(40)).collect();
+        assert!(run[..MAX_REPEATS_IN_A_ROW].iter().all(|c| *c == PictureClass::Repeat), "{run:?}");
+        assert_eq!(run[MAX_REPEATS_IN_A_ROW], PictureClass::Uncertain);
     }
 
     #[test]

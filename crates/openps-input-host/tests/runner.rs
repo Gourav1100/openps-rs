@@ -104,6 +104,28 @@ fn keys_drive_the_left_stick_and_releasing_recentres_it() {
 }
 
 #[test]
+fn a_click_queued_while_the_engine_is_busy_keeps_both_edges() {
+    use openps_input::state::Button;
+    let (r, hub, log) = start(true);
+    {
+        let mut held = log.lock().unwrap();
+        held.pads.clear();
+        // Hold the output, not the capture thread, until both edges have arrived.
+        std::thread::sleep(Duration::from_millis(30));
+        hub.key_event("Space", true, false);
+        hub.key_event("Space", false, false);
+    }
+    assert!(
+        wait(Duration::from_secs(2), || {
+            let l = log.lock().unwrap();
+            l.pads.windows(2).any(|p| p[0].buttons.contains(&Button::CROSS) && !p[1].buttons.contains(&Button::CROSS))
+        }),
+        "a short click must not disappear between snapshots"
+    );
+    r.stop();
+}
+
+#[test]
 fn the_cursor_is_engaged_at_the_window_centre_and_always_released_on_stop() {
     let (r, _hub, log) = start(true);
     assert!(wait(Duration::from_secs(2), || log.lock().unwrap().cursor.iter().any(|c| c.starts_with("engage"))));

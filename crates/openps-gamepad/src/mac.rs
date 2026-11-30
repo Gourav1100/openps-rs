@@ -222,9 +222,11 @@ fn send_battery(s: &Shared, id: u32, c: &GCController) {
 }
 
 fn send_state(s: &Shared, id: u32, c: &GCController) {
+    let captured_at = Instant::now();
     let Some(gp) = (unsafe { c.extendedGamepad() }) else { return };
     let dz = *s.deadzone.lock().unwrap_or_else(PoisonError::into_inner);
-    let state = to_state(&read(&gp), dz);
+    let mut state = to_state(&read(&gp), dz);
+    state.captured_at = Some(captured_at);
     if openps_input::trace::enabled() {
         log::info!(
             "input_trace t={} stage=source_emit pad={id} {}",

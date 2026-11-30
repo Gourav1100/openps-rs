@@ -192,7 +192,11 @@ impl std::error::Error for Error {}
 /// A decoded picture. Cheap to move; holds a retained `CVPixelBuffer`.
 pub struct Frame {
     buffer: CVImageBufferRef,
+    /// Presentation timestamp handed to VideoToolbox: a decode-order hint, not a console render timestamp.
     pub pts: i64,
+    /// Transport frame id, carried explicitly through VideoToolbox's per-frame refcon (never recovered from `pts`).
+    source_id: u16,
+    pub decoded_at: std::time::Instant,
 }
 // A retained CVPixelBuffer is thread-safe to hand across threads (CoreVideo buffers are reference counted).
 unsafe impl Send for Frame {}
@@ -204,9 +208,9 @@ impl Frame {
     pub fn height(&self) -> usize {
         unsafe { CVPixelBufferGetHeight(self.buffer) }
     }
-    /// The id the source frame carried (the pipeline encodes it as `id * 1500` in the presentation time).
+    /// The transport id of the access unit this picture was decoded from.
     pub fn source_id(&self) -> u16 {
-        (self.pts / 1500) as u16
+        self.source_id
     }
     /// The backing `IOSurface` (for zero-copy Metal textures), valid while the frame lives. Null if there is none.
     pub fn io_surface(&self) -> *mut c_void {
@@ -268,7 +272,7 @@ type Queue = Arc<Mutex<Vec<Result<Frame, OSStatus>>>>;
 
 extern "C" fn on_frame(
     refcon: *mut c_void,
-    _frame_refcon: *mut c_void,
+    frame_refcon: *mut c_void,
     status: OSStatus,
     _info: u32,
     image: CVImageBufferRef,
@@ -278,7 +282,12 @@ extern "C" fn on_frame(
     // SAFETY: refcon is `Arc::as_ptr` of the queue owned by the decoder, which outlives the session.
     let queue = unsafe { &*(refcon as *const Mutex<Vec<Result<Frame, OSStatus>>>) };
     let item = if status == 0 && !image.is_null() {
-        Ok(Frame { buffer: unsafe { CFRetain(image) }, pts: pts.value })
+        Ok(Frame {
+            buffer: unsafe { CFRetain(image) },
+            pts: pts.value,
+            source_id: frame_refcon as usize as u16,
+            decoded_at: std::time::Instant::now(),
+        })
     } else {
         Err(status)
     };
@@ -404,9 +413,15 @@ impl Decoder {
         }
     }
 
-    /// Decode one Annex-B access unit. Parameter sets that differ from the current ones (resolution change,
-    /// encoder restart) rebuild the session first. Returns the pictures produced (usually one).
+    /// Decode one Annex-B access unit whose source id follows the legacy `id * 1500` timestamp convention.
+    /// Prefer [`Decoder::decode_unit`], which carries the id explicitly.
     pub fn decode_annex_b(&mut self, annex_b: &[u8], pts: i64) -> Result<Vec<Frame>, Error> {
+        self.decode_unit(annex_b, (pts / 1500) as u16, pts)
+    }
+
+    /// Decode one Annex-B access unit. Parameter sets that differ from the current ones (resolution change,
+    /// encoder restart) rebuild the session first. Returns the pictures produced (usually one), each tagged with `source_id`.
+    pub fn decode_unit(&mut self, annex_b: &[u8], source_id: u16, pts: i64) -> Result<Vec<Frame>, Error> {
         let au = nal::analyse(self.codec, annex_b);
         if !au.in_band.sps.is_empty() && !au.in_band.pps.is_empty() && changed(&self.params, &au.in_band) {
             let mut merged = self.params.clone();
@@ -428,12 +443,12 @@ impl Decoder {
         if !self.synced && !au.keyframe {
             return Err(Error::NeedKeyframe);
         }
-        self.decode_avcc(&au.avcc, pts)?;
+        self.decode_avcc(&au.avcc, source_id, pts)?;
         self.synced = true;
         self.take()
     }
 
-    fn decode_avcc(&mut self, avcc: &[u8], pts: i64) -> Result<(), Error> {
+    fn decode_avcc(&mut self, avcc: &[u8], source_id: u16, pts: i64) -> Result<(), Error> {
         unsafe {
             let mut block = ptr::null();
             // Let CoreMedia allocate and own the memory, then copy in: no lifetime coupling to `avcc`.
@@ -478,7 +493,9 @@ impl Decoder {
             if st != 0 || sample.is_null() {
                 return Err(Error::Decode(st));
             }
-            let st = VTDecompressionSessionDecodeFrame(self.session, sample, 0, ptr::null_mut(), ptr::null_mut());
+            // the id rides in the per-frame refcon (a plain integer, never dereferenced) so reordering cannot mislabel a picture
+            let refcon = usize::from(source_id) as *mut c_void;
+            let st = VTDecompressionSessionDecodeFrame(self.session, sample, 0, refcon, ptr::null_mut());
             CFRelease(sample);
             if st != 0 {
                 return Err(Error::Decode(st));

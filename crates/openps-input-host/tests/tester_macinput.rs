@@ -215,10 +215,10 @@ fn press_messages_carry_the_held_set_and_releases_wake_the_engine() {
     h.key_event("ControlLeft", false, false);
     h.button_event(2, true);
     let m: Vec<Msg> = rx.try_iter().collect();
-    assert!(matches!(&m[0], Msg::Press(Input::Key(Key::LEFT_CONTROL), s) if s.len() == 1));
-    assert!(matches!(&m[1], Msg::Press(Input::Key(Key::F10), s) if s.len() == 2));
-    assert!(matches!(&m[2], Msg::Wake) && matches!(&m[3], Msg::Wake));
-    assert!(matches!(&m[4], Msg::Press(Input::Mouse(MouseInput::MOUSE_RIGHT), _)));
+    assert!(matches!(&m[0], Msg::Press(Input::Key(Key::LEFT_CONTROL), s, _) if s.len() == 1));
+    assert!(matches!(&m[1], Msg::Press(Input::Key(Key::F10), s, _) if s.len() == 2));
+    assert!(matches!(&m[2], Msg::Release(_, _)) && matches!(&m[3], Msg::Release(_, _)));
+    assert!(matches!(&m[4], Msg::Press(Input::Mouse(MouseInput::MOUSE_RIGHT), _, _)));
     assert_eq!(m.len(), 5);
     h.detach();
     h.key_event("KeyA", true, false);

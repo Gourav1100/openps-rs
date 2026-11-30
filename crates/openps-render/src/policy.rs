@@ -1,7 +1,9 @@
 //! Presentation rate and quality settings, independent of graphics APIs.
 
 pub fn requested_rate(s: &RenderSettings, source_hz: f64) -> u16 {
-    if s.gen_factor > 0.0 {
+    if s.mode == FrameMode::LowLatency {
+        source_hz.round().clamp(1.0, 1000.0) as u16
+    } else if s.gen_factor > 0.0 {
         (source_hz.max(1.0) * f64::from(s.gen_factor)).round().clamp(1.0, 1000.0) as u16
     } else {
         s.display_hz
@@ -91,10 +93,60 @@ impl Upscale {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameMode {
-    /// Real frames show at once; extra frames are predicted forward. No added latency.
+    /// Present the newest decoded picture, without interpolation or jitter buffering.
+    LowLatency,
+    /// Balanced: deadline-based selection; optional generated frames predict forward, never interpolate toward a future frame.
     ZeroLatency,
     /// Extra frames are interpolated between real ones. Cleanest picture, one source frame of added latency.
     Smooth,
+}
+
+impl FrameMode {
+    /// Select decoded pictures only; compressed packets must still reach the decoder in order.
+    /// Balanced keeps at most 4 ms of arrival slack; Smooth retains ordered interpolation history.
+    pub fn select<T>(
+        self,
+        mailbox: &mut std::collections::VecDeque<T>,
+        target: f64,
+        arrived: impl Fn(&T) -> f64,
+    ) -> (Option<T>, usize) {
+        let mut dropped = 0;
+        if self == Self::LowLatency {
+            let newest = mailbox.pop_back();
+            dropped = mailbox.len();
+            mailbox.clear();
+            return (newest, dropped);
+        }
+        if self == Self::ZeroLatency {
+            while mailbox.len() > 1 && mailbox.get(1).is_some_and(|p| arrived(p) <= target - 0.004) {
+                mailbox.pop_front();
+                dropped += 1;
+            }
+        }
+        (mailbox.pop_front(), dropped)
+    }
+}
+
+/// Three missing content intervals break motion history. Raw IDs still advance at the console's 60 Hz stream rate.
+pub fn motion_history_gap(raw_gap: u16, elapsed: f64, content_hz: f64) -> bool {
+    let hz = content_hz.clamp(1.0, 60.0);
+    raw_gap > (3.0 * 60.0 / hz).ceil() as u16 || elapsed > (3.0 / hz).max(0.050)
+}
+
+/// How far ahead Responsive frame generation may predict while the scene cadence is confidently known, and while it is not.
+pub const PREDICTION_CAP_S: f64 = 0.012;
+pub const PREDICTION_CAP_UNCERTAIN_S: f64 = 0.008;
+
+/// Responsive generation's forward phase, limited: `ahead_s` is how far past the newest real frame the picture would be predicted. Past
+/// the cap the real frame is shown instead (a long extrapolation is more often wrong than smooth), and less is allowed when the cadence
+/// estimate is not confident.
+pub fn prediction_alpha(alpha: f32, ahead_s: f64, cadence_confidence: f64) -> f32 {
+    let cap = if cadence_confidence >= crate::cadence::MIN_CONFIDENCE { PREDICTION_CAP_S } else { PREDICTION_CAP_UNCERTAIN_S };
+    if ahead_s.is_finite() && ahead_s <= cap + 1e-9 {
+        alpha
+    } else {
+        0.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,6 +175,10 @@ pub struct RenderSettings {
     pub jitter_buffer: bool,
     /// Make and present frames above the display's refresh rate (see `effective_rate`).
     pub uncapped: bool,
+    /// Permit unsynchronized presentation as an explicit latency/tearing tradeoff.
+    pub allow_tearing: bool,
+    /// GPU command buffers allowed in flight (1 or 2); one is an experiment, not always faster.
+    pub gpu_frames: u8,
     /// Edge contrast of the upscaler, 0.0 (smooth) ..= 1.0 (as MetalFX makes it).
     pub sharpness: f32,
     /// Adaptive sharpening (RCAS) of the upscaled picture, 0.0 (off) ..= 2.0; 1.0 is the measured best (see `gpu::rcas_lobe`).
@@ -147,6 +203,8 @@ impl Default for RenderSettings {
             adaptive: false,
             jitter_buffer: false,
             uncapped: false,
+            allow_tearing: false,
+            gpu_frames: 2,
             sharpness: 1.0,
             rcas: 1.0,
             saturation: 1.0,
@@ -155,3 +213,53 @@ impl Default for RenderSettings {
     }
 }
 
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn responsive_prediction_is_capped_and_tighter_when_the_cadence_is_uncertain() {
+        // 60 fps to 120 Hz: half an interval (8.3 ms) ahead is allowed
+        assert_eq!(prediction_alpha(0.5, 0.5 / 60.0, 1.0), 0.5);
+        // 60 fps to 90 Hz: 11.1 ms passes while confident, not while uncertain
+        assert_eq!(prediction_alpha(0.67, 0.667 / 60.0, 1.0), 0.67);
+        assert_eq!(prediction_alpha(0.67, 0.667 / 60.0, 0.5), 0.0);
+        // a 30 fps game at 60 Hz would be predicted a whole 16.7 ms ahead: the real frame is shown
+        assert_eq!(prediction_alpha(0.5, 1.0 / 60.0, 1.0), 0.0);
+        assert_eq!(prediction_alpha(0.2, f64::NAN, 1.0), 0.0);
+    }
+
+    #[test]
+    fn normal_low_fps_content_preserves_history_but_stalls_reset_it() {
+        assert!(!motion_history_gap(4, 1.0 / 15.0, 15.0));
+        assert!(!motion_history_gap(5, 1.0 / 12.0, 12.0));
+        assert!(motion_history_gap(4, 0.067, 60.0));
+        assert!(motion_history_gap(1, 0.1, 60.0));
+        assert!(!motion_history_gap(1, 0.0167, 60.0));
+    }
+
+    #[test]
+    fn low_latency_discards_stale_decoded_frames_without_affecting_smooth() {
+        let queue = VecDeque::from([0.0, 0.016, 0.032]);
+        let mut low = queue.clone();
+        assert_eq!(FrameMode::LowLatency.select(&mut low, 0.033, |p| *p), (Some(0.032), 2));
+        assert!(low.is_empty());
+        let mut smooth = queue;
+        assert_eq!(FrameMode::Smooth.select(&mut smooth, 0.033, |p| *p), (Some(0.0), 0));
+        assert_eq!(smooth.len(), 2);
+    }
+
+    #[test]
+    fn balanced_discards_overdue_pictures_but_keeps_bounded_arrival_slack() {
+        let mut queue = VecDeque::from([0.0, 0.016, 0.032]);
+        assert_eq!(FrameMode::ZeroLatency.select(&mut queue, 0.033, |p| *p), (Some(0.016), 1));
+        assert_eq!(queue, VecDeque::from([0.032]));
+    }
+
+    #[test]
+    fn low_latency_never_requests_generated_frames() {
+        let s = RenderSettings { mode: FrameMode::LowLatency, gen_factor: 3.0, ..Default::default() };
+        assert_eq!(requested_rate(&s, 60.0), 60);
+    }
+}

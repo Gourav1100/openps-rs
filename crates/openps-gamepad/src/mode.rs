@@ -189,7 +189,9 @@ impl Arbiter {
                 out.push(PadCmd::Connected { slot, connected: true });
             }
             if self.live() {
-                out.push(PadCmd::State { slot, state: s.state.clone() });
+                let mut state = s.state.clone();
+                state.captured_at = None; // a replay is not a new capture
+                out.push(PadCmd::State { slot, state });
                 if let Some(sensors) = s.sensors {
                     out.push(PadCmd::Sensors { slot, sensors });
                 }
@@ -226,7 +228,9 @@ impl Arbiter {
         for (slot, s) in self.slots.iter().enumerate() {
             let Some(s) = s else { continue };
             if live {
-                out.push(PadCmd::State { slot, state: s.state.clone() });
+                let mut state = s.state.clone();
+                state.captured_at = None;
+                out.push(PadCmd::State { slot, state });
                 if let Some(sensors) = s.sensors {
                     out.push(PadCmd::Sensors { slot, sensors });
                 }

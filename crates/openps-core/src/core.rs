@@ -160,7 +160,7 @@ struct Active {
     commander: Option<Commander>,
     control: Sender<ControlCommand>,
     stop_control: Arc<AtomicBool>,
-    /// The user (or the app exit) asked to end this session before it had a commander. Survives the Auto-bitrate retry.
+    /// The user (or the app exit) asked to end this session before it had a commander. Survives the H.264 retry.
     cancel: Arc<AtomicBool>,
 }
 
@@ -180,8 +180,6 @@ struct Inner {
     /// What Auto bitrate may ask for, given the console's address. Replaceable so tests do not depend on this machine's network.
     auto_probe: Mutex<AutoProbe>,
     remote: Mutex<Option<Arc<dyn RemoteRegistrar>>>,
-    /// Consoles (by address) that failed while Auto asked for a raised bitrate: they get the default from then on, until restart.
-    auto_failed: Mutex<std::collections::HashSet<String>>,
     remote_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// How long a connected session may show no picture before it is failed.
     first_picture_timeout: Mutex<Duration>,
@@ -229,7 +227,6 @@ impl Core {
                 senkusha: b.senkusha,
                 auto_probe: Mutex::new(Arc::new(crate::netlink::auto_kbps_for)),
                 remote: Mutex::new(None),
-                auto_failed: Mutex::new(Default::default()),
                 remote_cancel: Mutex::new(None),
                 first_picture_timeout: Mutex::new(picture::GIVE_UP_AFTER),
             }),
@@ -632,8 +629,8 @@ impl Core {
         self.set_state(SessionState::Failed { reason: "internal error while handling the stream".into() });
     }
 
-    /// The session thread. A session that fails BEFORE it connects while Auto asked for a large bitrate is tried once more with the
-    /// conservative default: the console's reaction to a very large request is not known, and a failure must not be the user's problem.
+    /// The session thread. A session that fails is reported as failed, whatever bitrate Auto asked for: it is never retried at a lower
+    /// one. The only retry is H.264 when the decoder cannot show HEVC or HDR.
     #[allow(clippy::too_many_arguments)]
     fn drive(
         &self,
@@ -646,7 +643,7 @@ impl Core {
         cancel: Arc<AtomicBool>,
     ) {
         let mut probe = None;
-        if opts.bitrate == -1 && !self.inner.auto_failed.lock_ok().contains(&host) {
+        if opts.bitrate == -1 {
             let measure = self.inner.auto_probe.lock_ok().clone();
             let host = host.clone();
             let cancel = cancel.clone();
@@ -657,7 +654,7 @@ impl Core {
             probe = Some(rx);
         }
         let mut auto = None;
-        let (mut terminal, up) = self.drive_once(
+        let mut terminal = self.drive_once(
             rec.clone(),
             secrets.clone(),
             host.clone(),
@@ -674,15 +671,6 @@ impl Core {
             log::warn!("{}; retrying with H.264", picture::DECODER_REASON);
             let h264 = StreamOptions { hevc: false, hdr: false, ..opts };
             terminal = self.restart(rec, secrets, host, h264, &stop_control, &cancel, auto);
-        } else if let (Some(why), Some(kbps)) = (needs_default_bitrate(&terminal, up), auto) {
-            let detail = match &terminal {
-                SessionState::Failed { reason } => reason.clone(),
-                SessionState::Closed { reason } => reason.clone().unwrap_or_default(),
-                _ => String::new(),
-            };
-            log::warn!("{why} ({detail}) while asking for {kbps} kbit/s; retrying with the default bitrate and not raising it for this console again until OpenPS restarts");
-            self.inner.auto_failed.lock_ok().insert(host.clone());
-            terminal = self.restart(rec, secrets, host, opts, &stop_control, &cancel, None);
         }
         // free the slot BEFORE announcing the end: a handler that reacts by connecting again must be allowed to
         if let Some(a) = self.inner.active.lock_ok().take() {
@@ -718,11 +706,10 @@ impl Core {
         }
         stop_control.store(false, Ordering::Relaxed);
         self.set_state(SessionState::Connecting);
-        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, &mut auto_kbps, None).0
+        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, &mut auto_kbps, None)
     }
 
-    /// One attempt: sets up, runs and tears down a session, reporting every step. Returns how it ended and, if it ever connected, how
-    /// long the session ran after that.
+    /// One attempt: sets up, runs and tears down a session, reporting every step. Returns how it ended.
     #[allow(clippy::too_many_arguments)]
     fn drive_once(
         &self,
@@ -735,8 +722,7 @@ impl Core {
         cancel: &Arc<AtomicBool>,
         auto_kbps: &mut Option<i32>,
         probe: Option<std::sync::mpsc::Receiver<Option<i32>>>,
-    ) -> (SessionState, Option<Duration>) {
-        let end = |_: &Core, s: SessionState| (s, None);
+    ) -> SessionState {
         let device: DeviceType = rec.device.into();
         let reg = Registered {
             device,
@@ -753,7 +739,7 @@ impl Core {
         };
         let opened = self.inner.backend.open_control(&host, device, &rec.version, &reg, streaming);
         if cancel.load(Ordering::Relaxed) {
-            return end(self, SessionState::Closed { reason: None });
+            return SessionState::Closed { reason: None };
         }
         let mut control = match opened {
             Ok(c) => c,
@@ -761,22 +747,22 @@ impl Core {
                 if let Some(rx) = probe {
                     *auto_kbps = rx.recv_timeout(Duration::from_millis(100)).ok().flatten();
                 }
-                return end(self, SessionState::Failed { reason: CoreError::from(e).to_string() });
+                return SessionState::Failed { reason: CoreError::from(e).to_string() };
             }
         };
         if control.info().prohibited {
-            return end(self, SessionState::Failed { reason: "the console currently does not allow streaming".into() });
+            return SessionState::Failed { reason: "the console currently does not allow streaming".into() };
         }
         let session_id = match control::await_session_id(&mut *control, &ctl_rx, cancel, &*self.inner.events) {
             Ok(Some(id)) => id,
-            Ok(None) => return end(self, SessionState::Closed { reason: None }),
-            Err(e) => return end(self, SessionState::Failed { reason: e.to_string() }),
+            Ok(None) => return SessionState::Closed { reason: None },
+            Err(e) => return SessionState::Failed { reason: e.to_string() },
         };
         if let Some(rx) = probe {
             *auto_kbps = rx.recv_timeout(Duration::from_millis(150)).ok().flatten();
         }
         if cancel.load(Ordering::Relaxed) {
-            return end(self, SessionState::Closed { reason: None });
+            return SessionState::Closed { reason: None };
         }
         let (cipher, version_used) = (control.cipher(), control.version());
         if version_used != rec.version {
@@ -785,7 +771,7 @@ impl Core {
         }
         let (stream_link, test_link) = match self.inner.backend.open_links(&host) {
             Ok(l) => l,
-            Err(e) => return end(self, SessionState::Failed { reason: format!("cannot open network sockets: {e}") }),
+            Err(e) => return SessionState::Failed { reason: format!("cannot open network sockets: {e}") },
         };
 
         let ps5 = rec.device == Device::Ps5;
@@ -888,7 +874,7 @@ impl Core {
         if let Ok(t) = ctl {
             let _ = t.join();
         }
-        (terminal, counters.connected.map(|t| t.elapsed()))
+        terminal
     }
 
     /// Map one session notice to state/media. Returns the final state when the session is over.
@@ -1013,7 +999,7 @@ impl Core {
             let g = self.inner.active.lock_ok();
             let a = g.as_ref().ok_or(CoreError::NotConnected)?;
             if a.commander.is_none() {
-                // still setting up (or between the attempts of the Auto retry): remember the request, the driver honours it
+                // still setting up or waiting to retry with H.264: remember the request for the driver
                 a.cancel.store(true, Ordering::Relaxed);
                 a.stop_control.store(true, Ordering::Relaxed);
             }
@@ -1058,26 +1044,6 @@ impl Core {
 /// nothing to adapt, so the packets are left out.
 fn sends_congestion(bitrate: i32) -> bool {
     bitrate == -1
-}
-
-/// A session that ends within this long after connecting, on the console's initiative, did not really start.
-const EARLY_END: Duration = Duration::from_secs(20);
-
-/// Whether a session that asked for a raised Auto bitrate should be tried again with the default, and why: it failed before connecting,
-/// or the console ended it (or it failed) shortly after connecting. A session the user ended (`Closed` without a reason) never qualifies.
-fn needs_default_bitrate(terminal: &SessionState, up: Option<Duration>) -> Option<&'static str> {
-    if let SessionState::Closed { reason: Some(reason) } = terminal {
-        if reason.trim().eq_ignore_ascii_case("server shutting down") {
-            return None;
-        }
-    }
-    match (terminal, up) {
-        (SessionState::Failed { .. }, None) => Some("the session failed before connecting"),
-        (SessionState::Failed { .. } | SessionState::Closed { reason: Some(_) }, Some(d)) if d < EARLY_END => {
-            Some("the console ended the session shortly after it started")
-        }
-        _ => None,
-    }
 }
 
 struct Counters {
@@ -1147,6 +1113,11 @@ impl Counters {
             datagrams_out: s.datagrams_out,
             packet_loss_percent,
             poor_network: packet_loss_percent.is_some() && self.poor_network,
+            input_states_coalesced: s.input_states_coalesced,
+            input_capture_to_send_samples: s.input_capture_to_send_samples,
+            input_capture_to_send_p50_us: s.input_capture_to_send_p50_us,
+            input_capture_to_send_p95_us: s.input_capture_to_send_p95_us,
+            input_capture_to_send_p99_us: s.input_capture_to_send_p99_us,
         }));
         self.next_sample();
     }
@@ -1163,33 +1134,6 @@ fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
-    use std::time::Duration;
-
-    fn failed() -> SessionState {
-        SessionState::Failed { reason: "x".into() }
-    }
-    fn closed(r: Option<&str>) -> SessionState {
-        SessionState::Closed { reason: r.map(String::from) }
-    }
-
-    #[test]
-    fn a_raised_bitrate_is_given_up_when_the_session_fails_early_but_not_when_the_user_ends_it() {
-        let secs = |n| Some(Duration::from_secs(n));
-        assert!(needs_default_bitrate(&failed(), None).is_some(), "never connected");
-        assert!(needs_default_bitrate(&failed(), secs(3)).is_some(), "failed 3 s after connecting");
-        assert!(
-            needs_default_bitrate(&closed(Some("video send timeout")), secs(5)).is_some(),
-            "the console ended it early (the real case)"
-        );
-        assert!(needs_default_bitrate(&closed(Some("video send timeout")), secs(19)).is_some());
-        // later is not this problem; and a session the user ended is never retried
-        assert!(needs_default_bitrate(&closed(Some("video send timeout")), secs(20)).is_none());
-        assert!(needs_default_bitrate(&failed(), secs(600)).is_none());
-        assert!(needs_default_bitrate(&closed(None), secs(2)).is_none(), "the user pressed Disconnect");
-        assert!(needs_default_bitrate(&closed(Some("Server shutting down")), secs(2)).is_none());
-        assert!(needs_default_bitrate(&closed(None), None).is_none(), "cancelled while connecting");
-        assert!(needs_default_bitrate(&SessionState::Idle, secs(1)).is_none());
-    }
 
     #[test]
     fn congestion_is_reported_only_for_an_automatic_bitrate() {

@@ -52,6 +52,24 @@ fn identical_states_are_not_resent() {
 }
 
 #[test]
+fn capture_time_is_forwarded_once_but_not_reused_for_handovers_or_resync() {
+    let mut a = ready();
+    let at = std::time::Instant::now();
+    let mut s = pressed();
+    s.captured_at = Some(at);
+    let out = a.on_event(up(10, s.clone()));
+    let PadCmd::State { state, .. } = &out[0] else { panic!() };
+    assert_eq!(state.captured_at, Some(at));
+    s.captured_at = Some(std::time::Instant::now());
+    assert!(a.on_event(up(10, s)).is_empty(), "capture metadata must not defeat deduplication");
+    a.set_keyboard_mode(true);
+    for cmds in [a.set_keyboard_mode(false), a.resync()] {
+        let PadCmd::State { state, .. } = &cmds[0] else { panic!() };
+        assert_eq!(state.captured_at, None, "cached states must not inflate capture latency");
+    }
+}
+
+#[test]
 fn losing_focus_releases_everything_and_regaining_it_restores() {
     let mut a = ready();
     a.on_event(up(10, pressed()));

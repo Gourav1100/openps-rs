@@ -34,6 +34,11 @@ pub struct StreamStats {
     pub datagrams_out: u64,
     pub packet_loss_percent: Option<f64>,
     pub poor_network: bool,
+    pub input_states_coalesced: u64,
+    pub input_capture_to_send_samples: u64,
+    pub input_capture_to_send_p50_us: u64,
+    pub input_capture_to_send_p95_us: u64,
+    pub input_capture_to_send_p99_us: u64,
 }
 
 pub trait EventSink: Send + Sync {

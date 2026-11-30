@@ -1,6 +1,8 @@
 //! Backend-independent render policy shared by native presentation hosts.
+pub mod cadence;
 pub mod camera;
 pub mod ladder;
+pub mod latency;
 pub mod look;
 pub mod timeline;
 
@@ -15,4 +17,3 @@ pub fn now() -> f64 {
     static T0: OnceLock<Instant> = OnceLock::new();
     T0.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
-

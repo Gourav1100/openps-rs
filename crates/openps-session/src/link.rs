@@ -9,6 +9,10 @@ use std::time::Duration;
 
 pub trait PacketSink: Send {
     fn send(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Whether the datagram was actually submitted. Loss-tolerant transports can report a local drop as `Ok(false)`.
+    fn send_tracked(&mut self, data: &[u8]) -> io::Result<bool> {
+        self.send(data).map(|()| true)
+    }
 }
 
 pub trait PacketSource: Send {
@@ -59,8 +63,12 @@ fn is_transient(e: &io::Error) -> bool {
 
 impl PacketSink for UdpSink {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.send_tracked(data).map(|_| ())
+    }
+
+    fn send_tracked(&mut self, data: &[u8]) -> io::Result<bool> {
         match self.0.send(data) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             // UDP is lossy by contract: the protocol layers retransmit what matters. It is still worth knowing when a datagram never
             // left (a lost button release looks exactly like a delivered one otherwise), so say so, without flooding.
             Err(e) if is_transient(&e) => {
@@ -68,7 +76,7 @@ impl PacketSink for UdpSink {
                 if self.1 <= 3 || self.1.is_multiple_of(100) {
                     log::warn!("udp datagram not sent ({e}), {} dropped so far", self.1);
                 }
-                Ok(())
+                Ok(false)
             }
             Err(e) => Err(e),
         }

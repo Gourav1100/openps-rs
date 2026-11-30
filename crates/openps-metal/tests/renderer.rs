@@ -65,6 +65,30 @@ fn event_driven_mode_presents_each_real_frame_and_generates_nothing() {
 }
 
 #[test]
+fn low_latency_keeps_the_newest_frame_without_interpolation_or_playout() {
+    let r = renderer(RenderSettings {
+        mode: FrameMode::LowLatency,
+        gpu_frames: 1,
+        gen_factor: 3.0,
+        jitter_buffer: true,
+        ..Default::default()
+    });
+    let mut decoded = frames(150, OutputFormat::Bgra).into_iter();
+    for frame in decoded.by_ref().take(60) {
+        r.submit(frame);
+    }
+    feed(&r, decoded.collect(), 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let s = r.stats();
+    assert_eq!(s.errors, 0, "{s:?}");
+    assert!(!s.generating, "{s:?}");
+    assert_eq!(s.playout_ms, 0.0);
+    assert!(s.gpu_inflight <= 1, "{s:?}");
+    assert!(s.stale_frames_dropped + s.mailbox_drops > 0, "{s:?}");
+    assert!(s.real_frames >= 30, "{s:?}");
+}
+
+#[test]
 fn display_rate_above_the_source_generates_frames_in_between() {
     // generating frames above the source needs a display that can show them
     if openps_metal::main_display_hz() < 100.0 {
@@ -130,6 +154,8 @@ fn settings_can_change_while_streaming_in_every_combination() {
             saturation: 1.0,
             immersion: true,
             gen_factor: 0.0,
+            gpu_frames: 2,
+            allow_tearing: false,
         },
         RenderSettings {
             display_hz: 120,
@@ -148,6 +174,8 @@ fn settings_can_change_while_streaming_in_every_combination() {
             saturation: 1.0,
             immersion: false,
             gen_factor: 0.0,
+            gpu_frames: 2,
+            allow_tearing: false,
         },
         RenderSettings {
             display_hz: 60,
@@ -166,6 +194,8 @@ fn settings_can_change_while_streaming_in_every_combination() {
             saturation: 1.0,
             immersion: true,
             gen_factor: 0.0,
+            gpu_frames: 2,
+            allow_tearing: false,
         },
         RenderSettings {
             display_hz: 144,
@@ -184,6 +214,8 @@ fn settings_can_change_while_streaming_in_every_combination() {
             saturation: 1.0,
             immersion: false,
             gen_factor: 0.0,
+            gpu_frames: 2,
+            allow_tearing: false,
         },
     ];
     let fs = frames(240, OutputFormat::Bgra);
@@ -224,7 +256,7 @@ fn a_flood_of_frames_is_absorbed_by_the_mailbox_without_blocking_the_producer() 
     assert!(t0.elapsed() < Duration::from_millis(500), "submit must never wait for the GPU: {:?}", t0.elapsed());
     std::thread::sleep(Duration::from_millis(300));
     let s = r.stats();
-    assert!(s.mailbox_drops > 50, "{s:?}");
+    assert!(s.mailbox_drops + s.stale_frames_dropped > 50, "{s:?}");
 }
 
 #[test]
@@ -258,6 +290,8 @@ fn dropping_the_renderer_mid_stream_is_prompt_and_safe() {
             saturation: 1.0,
             immersion: true,
             gen_factor: 0.0,
+            gpu_frames: 2,
+            allow_tearing: false,
         });
         feed(&r, frames(20, OutputFormat::Bgra), 120.0);
         let t0 = Instant::now();

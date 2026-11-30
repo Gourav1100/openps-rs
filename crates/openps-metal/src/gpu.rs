@@ -164,6 +164,12 @@ pub fn rcas_lobe(strength: f32) -> f32 {
 /// Consecutive pictures the GPU must be too busy for (see [`finish_pass_too_slow`]) before the finishing pass is given up.
 pub const FINISH_GUARD_PICTURES: u32 = 120;
 
+/// Whether a generated phase is close enough to the middle of the pair for MetalFX's midpoint (within a quarter of a 240 Hz refresh
+/// of a 60 fps pair).
+pub fn fx_phase_is_midpoint(beta: f32) -> bool {
+    (beta - 0.5).abs() <= 0.06
+}
+
 pub struct Gpu {
     pub dev: Device,
     pub queue: Queue,
@@ -233,6 +239,10 @@ pub struct Gpu {
     pub fx_available: bool,
     /// Interpolate with MetalFX for the midpoint frame (set by the renderer: only when it is the right tool for the rate).
     pub fx_use: bool,
+    /// Content time between the two real frames the next ingest pairs, seconds (set by the renderer before `ingest`).
+    pub fx_pair_dt: f32,
+    /// Generated phases that MetalFX could not make (it only makes the midpoint), drawn by our own interpolator instead.
+    pub fx_phase_fallbacks: u64,
     /// How much of the MetalFX upscaler's edge contrast to keep: 1 = all of it, 0 = a plain smooth enlargement.
     pub sharpness: f32,
     /// Run the MetalFX scaler in linear light (half floats) instead of its perceptual mode: measured closer to the real picture at every bitrate.
@@ -386,6 +396,8 @@ impl Gpu {
             ingested: 0,
             spatial_scaler_available,
             fx_available: unsafe { MTLFXFrameInterpolatorDescriptor::supportsDevice(&dev_for_probe) },
+            fx_pair_dt: 1.0 / 60.0,
+            fx_phase_fallbacks: 0,
             fx_use: false,
             sharpness: 1.0,
             linear_upscale: true,
@@ -947,8 +959,15 @@ impl Gpu {
         let mut shown = cur.clone();
         if let (Some(prev), true) = (self.prev.clone(), self.motion_ready()) {
             let mid = if self.fx_use { self.fx_midpoint() } else { None };
-            // MetalFX only makes the midpoint: with it every frame shown is the older frame, the midpoint or the newer frame
-            let beta = if mid.is_some() { (beta * 2.0).round() / 2.0 } else { beta };
+            // MetalFX only makes the midpoint. Any other phase is drawn by our interpolator at its real time, never rounded to 0, 0.5 or 1.
+            let mid = match mid {
+                Some(m) if fx_phase_is_midpoint(beta) => Some(m),
+                Some(_) if beta > 0.001 && beta < 0.999 => {
+                    self.fx_phase_fallbacks += 1;
+                    None
+                }
+                _ => None,
+            };
             if beta >= 0.999 {
                 shown = cur.clone();
             } else if beta <= 0.001 {
@@ -1056,7 +1075,7 @@ impl Gpu {
             i.setOutputTexture(Some(&fx.out));
             i.setMotionVectorScaleX(1.0);
             i.setMotionVectorScaleY(1.0);
-            i.setDeltaTime(1.0 / 60.0);
+            i.setDeltaTime(self.fx_pair_dt);
             i.setNearPlane(0.1);
             i.setFarPlane(100.0);
             i.setFieldOfView(60.0_f32.to_radians());
@@ -1070,6 +1089,7 @@ impl Gpu {
     }
 
     /// The MetalFX midpoint, once its history is warm.
+    /// (Its `deltaTime` is the pair's real content interval, so a 30 fps pair is not described to it as 1/60 s.)
     fn fx_midpoint(&self) -> Option<Tex> {
         self.fx.as_ref().filter(|f| f.frames >= 4).map(|f| f.out.clone())
     }
@@ -1349,6 +1369,16 @@ pub(crate) fn dominant_motion(blocks: &[(f32, f32, f32)]) -> GlobalMotion {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    /// 60 -> 144 Hz asks for phases 0.42 and 0.83; neither may be shown as the MetalFX midpoint (that was the old silent rounding).
+    #[test]
+    fn only_a_midpoint_phase_uses_the_metalfx_midpoint() {
+        assert!(fx_phase_is_midpoint(0.5));
+        assert!(fx_phase_is_midpoint(0.46) && fx_phase_is_midpoint(0.54));
+        for beta in [0.25, 0.42, 0.583, 0.75, 0.83] {
+            assert!(!fx_phase_is_midpoint(beta), "{beta}");
+        }
+    }
 
     #[test]
     fn half_floats_decode() {

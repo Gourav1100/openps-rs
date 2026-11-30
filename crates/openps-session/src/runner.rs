@@ -138,8 +138,20 @@ impl Runner {
     fn recv(&mut self, timeout: Duration) -> Result<Option<Msg>, ()> {
         match self.rx.recv_timeout(timeout) {
             Ok(m) => {
-                self.shared.inbound.fetch_sub(1, Ordering::Relaxed);
-                Ok(Some(m))
+                if !matches!(m, Msg::LinkClosed(_)) {
+                    self.shared.inbound.fetch_sub(1, Ordering::Relaxed);
+                }
+                Ok(Some(match m {
+                    Msg::Pad(pad, slot) => {
+                        let state = slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                            .expect("each queued pad state is consumed once");
+                        Msg::Cmd(Command::Pad { pad, state })
+                    }
+                    m => m,
+                }))
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(()),
@@ -170,8 +182,7 @@ impl Runner {
 
     /// Did the application ask us to stop while we were busy on another link?
     fn stop_requested(&mut self) -> Option<Exit> {
-        while let Ok(m) = self.rx.try_recv() {
-            self.shared.inbound.fetch_sub(1, Ordering::Relaxed);
+        while let Ok(Some(m)) = self.recv(Duration::ZERO) {
             match m {
                 Msg::Cmd(Command::Disconnect) => return Some(Exit::Closed(None)),
                 Msg::LinkClosed(e) => return Some(Exit::Failed(format!("link closed: {e}"))),
@@ -295,6 +306,7 @@ impl Runner {
                     return Err(Exit::Closed(None));
                 }
                 Ok(Some(Msg::Cmd(_))) => {} // pad input before the stream exists is dropped
+                Ok(Some(Msg::Pad(..))) => unreachable!("recv unwraps pad messages"),
                 Ok(Some(Msg::LinkClosed(e))) => {
                     self.disconnect_handshake(&mut hs);
                     return Err(Exit::Failed(format!("link closed: {e}")));
@@ -396,7 +408,12 @@ impl Runner {
                 Ok(Some(Msg::Cmd(cmd))) => {
                     let now = self.now();
                     match cmd {
-                        Command::Pad { pad, state } => stream.update_pad(now, pad, &state),
+                        Command::Pad { pad, state } => {
+                            stream.update_pad(now, pad, &state);
+                            if let Err(e) = self.flush_input(stream, state.captured_at) {
+                                return Exit::Failed(e);
+                            }
+                        }
                         Command::PadConnected { pad, connected } => stream.set_pad_connected(now, pad, connected),
                         Command::Sensors { pad, gyro, accel, orientation } => {
                             stream.update_sensors(pad, gyro, accel, orientation)
@@ -406,6 +423,7 @@ impl Runner {
                     }
                 }
                 Ok(Some(Msg::LinkClosed(e))) => return Exit::Failed(format!("link closed: {e}")),
+                Ok(Some(Msg::Pad(..))) => unreachable!("recv unwraps pad messages"),
                 Ok(None) => {}
                 Err(()) => return Exit::Closed(None), // every handle dropped
             }
@@ -418,10 +436,22 @@ impl Runner {
     }
 
     fn flush(&mut self, stream: &mut Stream) -> Result<(), String> {
+        self.flush_input(stream, None)
+    }
+
+    fn flush_input(&mut self, stream: &mut Stream, captured_at: Option<Instant>) -> Result<(), String> {
         let t20 = stream.takion_version() >= 20;
         let packets: Vec<Vec<u8>> = std::iter::from_fn(|| stream.poll_transmit()).collect();
+        let mut last_input_send = None;
+        let mut input_dropped = false;
         for p in packets {
-            let sent = self.sink.send(&p);
+            let sent = self.sink.send_tracked(&p);
+            if matches!(p.first().map(|b| b & 0x0F), Some(1 | 6)) {
+                match &sent {
+                    Ok(true) => last_input_send = Some(Instant::now()),
+                    _ => input_dropped = true,
+                }
+            }
             if trace::enabled() {
                 if let Some((seq, key_pos)) = history_ids(&p, t20) {
                     if stream.take_traced_history(seq) {
@@ -429,13 +459,23 @@ impl Runner {
                             "input_trace t={} stage=udp_send kind=history seq={seq} key_pos={key_pos} len={} result={}",
                             trace::now_us(),
                             p.len(),
-                            sent.as_ref().map_or_else(|e| format!("error: {e}"), |()| "handed_to_socket".to_string())
+                            sent.as_ref().map_or_else(
+                                |e| format!("error: {e}"),
+                                |sent| if *sent { "handed_to_socket" } else { "dropped" }.to_string()
+                            )
                         );
                     }
                 }
             }
             sent.map_err(|e| format!("send failed: {e}"))?;
             self.shared.datagrams_out.fetch_add(1, Ordering::Relaxed);
+        }
+        if !input_dropped {
+            if let Some(elapsed) =
+                captured_at.zip(last_input_send).and_then(|(capture, sent)| sent.checked_duration_since(capture))
+            {
+                self.shared.input_latency.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(elapsed);
+            }
         }
         Ok(())
     }

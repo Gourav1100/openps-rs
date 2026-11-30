@@ -42,8 +42,8 @@ impl Platform for HubPlatform {
         self.hub.clear_pulses();
     }
     fn snapshot(&mut self) -> InputSnapshot {
-        let (dx, dy) = self.cursor.delta();
-        InputSnapshot::new(self.hub.take_pressed(), dx, dy)
+        let (dx, dy, at) = self.cursor.sample();
+        self.hub.take_snapshot(dx, dy, at)
     }
     // Input reaches us through the web view only while we are focused; there is no system-wide tap to configure.
     fn set_exclusive(&mut self, _keys: bool, _mouse: bool) {}

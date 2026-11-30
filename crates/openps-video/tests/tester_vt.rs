@@ -200,6 +200,16 @@ fn source_id_survives_the_full_u16_range_but_pts_arithmetic_is_i64() {
 }
 
 #[test]
+fn source_identity_is_carried_explicitly_not_derived_from_the_timestamp() {
+    let (s, units) = units(Codec::H264, "h264.annexb");
+    let mut dec = decoder(Codec::H264, &s);
+    for (id, pts) in [(7u16, 0i64), (65535, 42), (300, -9000)] {
+        let f = dec.decode_unit(&units[0], id, pts).unwrap();
+        assert_eq!(f[0].source_id(), id);
+    }
+}
+
+#[test]
 fn many_in_band_parameter_sets_are_handled_without_hanging() {
     let (s, units) = units(Codec::H264, "h264.annexb");
     let mut dec = decoder(Codec::H264, &s);

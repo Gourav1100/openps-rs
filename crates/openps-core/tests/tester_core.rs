@@ -362,38 +362,16 @@ fn an_event_sink_may_call_back_into_the_core_while_connecting() {
 }
 
 #[test]
-fn a_shutdown_requested_during_the_retry_settle_delay_must_cancel_the_retry() {
-    let r = rig_with(0.6, None);
-    r.core.set_auto_bitrate_probe(|_| Some(50_000));
-    r.fb.fail_first.store(true, Ordering::SeqCst);
-    r.core.connect(MAC, StreamOptions { bitrate: -1, ..Default::default() }).unwrap();
-    std::thread::sleep(Duration::from_millis(200)); // first attempt failed; the driver is in its settle sleep
-    assert_eq!(r.core.disconnect(), Ok(()), "no commander in this window: the request is remembered");
-    let c = r.core.clone();
-    let h = std::thread::spawn(move || c.shutdown());
-    h.join().unwrap();
-    let connecting = r.events.states().iter().filter(|s| **s == SessionState::Connecting).count();
-    assert_eq!(connecting, 1, "the retry started although the app asked to shut down");
-}
-
-#[test]
-fn the_auto_bitrate_retry_happens_once_and_ends_in_a_final_state() {
+fn a_failure_with_a_raised_auto_bitrate_is_not_retried() {
     let r = rig_with(0.05, None);
     r.core.set_auto_bitrate_probe(|_| Some(50_000));
     r.fb.fail_first.store(true, Ordering::SeqCst);
     r.core.connect(MAC, StreamOptions { bitrate: -1, ..Default::default() }).unwrap();
     wait_idle(&r.core);
-    assert_eq!(r.fb.open_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(r.fb.open_calls.load(Ordering::SeqCst), 1);
     let s = r.events.states();
-    assert_eq!(s.iter().filter(|x| **x == SessionState::Connecting).count(), 2);
+    assert_eq!(s.iter().filter(|x| **x == SessionState::Connecting).count(), 1);
     assert!(matches!(s.last(), Some(SessionState::Failed { .. })));
-    // a fixed bitrate is never retried
-    let r2 = rig_with(0.0, None);
-    r2.core.set_auto_bitrate_probe(|_| Some(50_000));
-    r2.fb.fail_first.store(true, Ordering::SeqCst);
-    r2.core.connect(MAC, StreamOptions { bitrate: 6000, ..Default::default() }).unwrap();
-    wait_idle(&r2.core);
-    assert_eq!(r2.fb.open_calls.load(Ordering::SeqCst), 1);
 }
 
 struct Boom;
@@ -449,7 +427,27 @@ fn stream_option_validation_never_panics_and_is_exact_at_the_boundaries() {
     for fps in [i32::MIN, -1, 0, 29, 30, 31, 59, 60, 61, i32::MAX] {
         assert_eq!(StreamOptions { fps, ..ok.clone() }.validate().is_ok(), matches!(fps, 30 | 60), "{fps}");
     }
-    for b in [i32::MIN, -2, -1, 0, 1, 1999, 2000, 15000, 15001, 100000, 100001, i32::MAX] {
+    for b in [
+        i32::MIN,
+        -2,
+        -1,
+        0,
+        1,
+        1999,
+        2000,
+        15000,
+        15001,
+        29999,
+        30000,
+        30001,
+        49999,
+        50000,
+        50001,
+        99999,
+        100000,
+        100001,
+        i32::MAX,
+    ] {
         assert_eq!(
             StreamOptions { bitrate: b, ..ok.clone() }.validate().is_ok(),
             b == -1 || (2_000..=100_000).contains(&b),
@@ -485,6 +483,21 @@ fn set_settings_rejects_garbage_without_touching_the_stored_value() {
     assert_eq!(r.core.settings().unwrap().fps, 60);
     let reopened = ConsoleStore::open(r.dir.path().join("state.json")).unwrap();
     assert_eq!(reopened.settings().unwrap().fps, 60);
+}
+
+#[test]
+fn legacy_custom_bitrates_survive_loading_saved_settings() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("state.json");
+    for bitrate in [2_000, 6_000, 10_000, 30_500] {
+        let options = StreamOptions { bitrate, settings_version: 5, volume: 35, ..Default::default() };
+        std::fs::write(&p, serde_json::json!({ "settings": options }).to_string()).unwrap();
+        let store = ConsoleStore::open(&p).unwrap();
+        let saved = store.settings().expect("a valid custom bitrate keeps the saved preferences");
+        assert_eq!(saved.bitrate, bitrate);
+        assert_eq!(saved.volume, 35);
+        assert_eq!(saved.settings_version, openps_core::types::SETTINGS_VERSION);
+    }
 }
 
 #[test]

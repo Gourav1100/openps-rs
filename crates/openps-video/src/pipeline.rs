@@ -176,7 +176,7 @@ impl Pipeline {
         if gap && !nal::analyse(dec.codec(), &unit.data).keyframe {
             dec.reset();
         }
-        let r = dec.decode_annex_b(&unit.data, i64::from(unit.id) * 1500);
+        let r = dec.decode_unit(&unit.data, unit.id, i64::from(unit.id) * 1500);
         match r {
             Ok(pictures) => {
                 if !pictures.is_empty() {
