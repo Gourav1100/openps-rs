@@ -1,3 +1,7 @@
 # Keep test scratch files inside the project instead of the system temp directory.
 [env]
 TMPDIR = { value = "target/tmp", relative = true, force = true }
+# Build the pinned libopus source by default, keeping package builds independent of Homebrew.
+LIBOPUS_NO_PKG = "1"
+# The bundled libopus declares CMake 3.1, below the minimum policy version in CMake 4.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

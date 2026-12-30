@@ -145,6 +145,7 @@ impl Backend for DemoBackend {
             host_id: MAC.replace(':', "").to_lowercase(),
             host_name: "Demo PS5".into(),
             status: Status::Ready,
+            system_version: None,
             addr: "127.0.0.1".parse().unwrap(),
         }])
     }

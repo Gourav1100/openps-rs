@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Takion wire protocol: protobuf messages, SCTP-like control chunks and the client handshake state machine (spec 02 sections 2, 5)"
 
 [dependencies]
+log = "0.4"
 openps-crypto = { path = "../openps-crypto" }
 prost = "0.13"
 k256 = { version = "0.13", features = ["ecdh"] }

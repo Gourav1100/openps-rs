@@ -5,6 +5,7 @@
 
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
@@ -108,7 +109,10 @@ pub fn parse_wifi_rate(json: &str, iface: &str) -> Option<u32> {
 
 /// Run a system tool with fixed arguments and a time limit; `None` on any problem.
 #[cfg(target_os = "macos")]
-fn run(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+fn run(program: &str, args: &[&str], limit: Duration, cancel: &AtomicBool) -> Option<String> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -125,7 +129,7 @@ fn run(program: &str, args: &[&str], limit: Duration) -> Option<String> {
     loop {
         match child.try_wait().ok()? {
             Some(_) => break,
-            None if start.elapsed() > limit => {
+            None if start.elapsed() > limit || cancel.load(Ordering::Relaxed) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None; // the reader ends when the pipe closes
@@ -136,39 +140,81 @@ fn run(program: &str, args: &[&str], limit: Duration) -> Option<String> {
     reader.join().ok()?
 }
 
+#[cfg(target_os = "macos")]
+type LinkCache = std::collections::HashMap<(String, bool), (Instant, Link)>;
+
+#[cfg(target_os = "macos")]
+static CACHE: std::sync::LazyLock<std::sync::Mutex<LinkCache>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "macos")]
+pub fn invalidate_link_cache() {
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.clear();
+    }
+}
+
 /// The link that reaches `host` (an IP address). Only fixed system tools are run; `host` was validated by the caller.
 #[cfg(target_os = "macos")]
-pub fn probe(host: &str) -> Option<Link> {
+fn probe(host: &str, cancel: &AtomicBool) -> Option<Link> {
     if host.parse::<std::net::IpAddr>().is_err() {
         return None; // a hostname could resolve anywhere: do not guess
     }
-    let (interface, gateway) = parse_route(&run("/sbin/route", &["-n", "get", host], Duration::from_secs(2))?)?;
+    let (interface, gateway) = parse_route(&run("/sbin/route", &["-n", "get", host], Duration::from_secs(2), cancel)?)?;
     let direct = !gateway;
-    let ports = run("/usr/sbin/networksetup", &["-listallhardwareports"], Duration::from_secs(2)).unwrap_or_default();
-    if is_wifi_port(&ports, &interface) {
-        let mbps = run("/usr/sbin/system_profiler", &["SPAirPortDataType", "-json"], Duration::from_secs(6))
-            .and_then(|j| parse_wifi_rate(&j, &interface));
-        return Some(Link { interface, medium: Medium::WiFi, mbps, direct });
+    let id = (interface.clone(), direct);
+    if let Some(link) = CACHE.lock().ok().and_then(|mut cache| {
+        cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+        cache.get(&id).map(|(_, link)| link.clone())
+    }) {
+        return Some(link);
     }
-    let mbps = run("/sbin/ifconfig", &[&interface], Duration::from_secs(2)).and_then(|o| parse_media_mbps(&o));
-    let medium = if mbps.is_some() { Medium::Wired } else { Medium::Unknown };
-    Some(Link { interface, medium, mbps, direct })
+    let ports =
+        run("/usr/sbin/networksetup", &["-listallhardwareports"], Duration::from_secs(2), cancel).unwrap_or_default();
+    let link = if is_wifi_port(&ports, &interface) {
+        let mbps = run("/usr/sbin/system_profiler", &["SPAirPortDataType", "-json"], Duration::from_secs(6), cancel)
+            .and_then(|j| parse_wifi_rate(&j, &interface));
+        Link { interface, medium: Medium::WiFi, mbps, direct }
+    } else {
+        let mbps =
+            run("/sbin/ifconfig", &[&interface], Duration::from_secs(2), cancel).and_then(|o| parse_media_mbps(&o));
+        let medium = if mbps.is_some() { Medium::Wired } else { Medium::Unknown };
+        Link { interface, medium, mbps, direct }
+    };
+    if link.mbps.is_some() && !cancel.load(Ordering::Relaxed) {
+        if let Ok(mut cache) = CACHE.lock() {
+            if cache.len() < 16 {
+                cache.insert(id, (Instant::now(), link.clone()));
+            }
+        }
+    }
+    Some(link)
 }
 
 /// Unqualified platforms retain the conservative resolution-based bitrate.
 #[cfg(not(target_os = "macos"))]
-pub fn probe(_host: &str) -> Option<Link> { None }
+fn probe(_host: &str, _: &AtomicBool) -> Option<Link> {
+    None
+}
 
 /// The bitrate Auto should request for `host`, with a log line saying why.
-pub fn auto_kbps_for(host: &str) -> Option<i32> {
-    let link = match probe(host) {
+pub fn auto_kbps_for(host: &str, cancel: &AtomicBool) -> Option<i32> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let link = match probe(host, cancel) {
         Some(l) => l,
         None => {
             log::info!("auto bitrate: could not read the link to {host}; using the default");
             return None;
         }
     };
-    let k = auto_kbps(&link);
+    let k = auto_kbps(&link).map(|rate| {
+        if link.medium == Medium::WiFi && std::env::var_os("OPENPS_EXPERIMENTAL_WIFI_CAP").is_some() {
+            rate.min(30_000)
+        } else {
+            rate
+        }
+    });
     log::info!(
         "auto bitrate: {} via {} ({:?}, {} Mbit/s, {}): {}",
         host,
@@ -261,15 +307,15 @@ mod tests {
 
     #[test]
     fn hostnames_and_garbage_are_never_probed() {
-        assert!(probe("example.com").is_none());
-        assert!(probe("1.2.3.4; reboot").is_none());
-        assert!(probe("").is_none());
+        assert!(probe("example.com", &AtomicBool::new(false)).is_none());
+        assert!(probe("1.2.3.4; reboot", &AtomicBool::new(false)).is_none());
+        assert!(probe("", &AtomicBool::new(false)).is_none());
     }
 
     #[test]
     fn a_real_probe_of_the_loopback_address_does_not_hang_or_panic() {
         let t = Instant::now();
-        let _ = probe("127.0.0.1");
+        let _ = probe("127.0.0.1", &AtomicBool::new(false));
         assert!(t.elapsed() < Duration::from_secs(10));
     }
 }

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The only hosts an intermediate may be fetched from (the original's `allowedAIALocations`).
 pub const ALLOWED_AIA_HOSTS: [&str; 3] = ["crt.comodoca.com", "crt.sectigo.com", "crt.usertrust.com"];
@@ -56,42 +56,118 @@ pub fn aia_url_allowed(url: &str) -> Option<(&str, &str)> {
 /// Total time one certificate download may take (DNS, connect, request and answer together).
 const FETCH_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Download a DER certificate over HTTP from an allowed host. The whole download (including the blocking name lookup) runs on a helper
+/// Download an intermediate certificate over HTTP from an allowed host. The whole download (including the blocking name lookup) runs on a helper
 /// thread and is abandoned after [`FETCH_DEADLINE`], so a stalling or trickling server cannot hold the TLS handshake.
 pub fn http_fetch(url: &str) -> Option<Vec<u8>> {
     aia_url_allowed(url)?;
     let url = url.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_blocking(&url));
+        let deadline = Instant::now() + FETCH_DEADLINE;
+        let _ = tx.send(follow_aia(&url, |url| fetch_blocking(url, deadline)));
     });
     rx.recv_timeout(FETCH_DEADLINE).ok().flatten()
 }
 
-fn fetch_blocking(url: &str) -> Option<Vec<u8>> {
+const MAX_REDIRECTS: usize = 3;
+const MAX_RESPONSE_BYTES: usize = MAX_CERT_BYTES + 4096;
+
+fn follow_aia(url: &str, mut fetch: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut url = url.to_owned();
+    let mut visited = Vec::with_capacity(MAX_REDIRECTS + 1);
+    for _ in 0..=MAX_REDIRECTS {
+        let (host, path) = aia_url_allowed(&url)?;
+        if visited.contains(&url) {
+            return None;
+        }
+        let response = fetch(&url)?;
+        if let Some(cert) = parse_cert_response(&response) {
+            return Some(cert);
+        }
+        let (headers, _) = response_parts(&response)?;
+        if !matches!(headers.split_whitespace().nth(1), Some("301" | "302" | "303" | "307" | "308")) {
+            return None;
+        }
+        let mut locations = headers.lines().skip(1).filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("Location").then_some(value.trim())
+        });
+        let target = locations.next()?;
+        if target.is_empty() || locations.next().is_some() || target.starts_with("//") {
+            return None;
+        }
+        let next = if target.contains("://") {
+            target.to_owned()
+        } else if target.starts_with('/') {
+            format!("http://{host}{target}")
+        } else if let Some((dir, _)) = path.rsplit_once('/') {
+            format!("http://{host}/{dir}/{target}")
+        } else {
+            format!("http://{host}/{target}")
+        };
+        visited.push(url);
+        url = next;
+    }
+    None
+}
+
+fn time_left(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then_some(left.min(Duration::from_secs(5)))
+}
+
+fn fetch_blocking(url: &str, deadline: Instant) -> Option<Vec<u8>> {
     let (host, path) = aia_url_allowed(url)?;
     let addr = (host, 80).to_socket_addrs().ok()?.next()?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut s = TcpStream::connect_timeout(&addr, time_left(deadline)?).ok()?;
+    s.set_write_timeout(Some(time_left(deadline)?)).ok()?;
     s.write_all(
         format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: OpenPS\r\n\r\n").as_bytes(),
     )
     .ok()?;
-    let mut buf = Vec::new();
-    s.take(MAX_CERT_BYTES as u64 + 4096).read_to_end(&mut buf).ok()?;
-    parse_cert_response(&buf)
+    let mut response = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        s.set_read_timeout(Some(time_left(deadline)?)).ok()?;
+        let n = s.read(&mut buf).ok()?;
+        if n == 0 {
+            return Some(response);
+        }
+        if response.len() + n > MAX_RESPONSE_BYTES {
+            return None;
+        }
+        response.extend_from_slice(&buf[..n]);
+    }
 }
 
-/// A `200` answer whose body looks like a DER certificate (an ASN.1 SEQUENCE, within the size limit).
-pub fn parse_cert_response(buf: &[u8]) -> Option<Vec<u8>> {
-    let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&buf[..split]);
-    if head.split_whitespace().nth(1) != Some("200") {
+fn response_parts(buf: &[u8]) -> Option<(&str, &[u8])> {
+    if buf.len() > MAX_RESPONSE_BYTES {
         return None;
     }
-    let body = &buf[split + 4..];
-    (body.len() >= 16 && body.len() <= MAX_CERT_BYTES && body[0] == 0x30).then(|| body.to_vec())
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    if split > 4096 {
+        return None;
+    }
+    let head = std::str::from_utf8(&buf[..split]).ok()?;
+    head.starts_with("HTTP/1.").then_some((head, &buf[split + 4..]))
+}
+
+/// Extract one intermediate from a bounded DER or PEM response. WebPKI validates the resulting chain.
+pub fn parse_cert_response(buf: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let (head, body) = response_parts(buf)?;
+    if head.split_whitespace().nth(1) != Some("200") || body.len() > MAX_CERT_BYTES {
+        return None;
+    }
+    let der = if body.first() == Some(&0x30) {
+        body.to_vec()
+    } else {
+        let pem = std::str::from_utf8(body).ok()?.trim();
+        let base64 = pem.strip_prefix("-----BEGIN CERTIFICATE-----")?.strip_suffix("-----END CERTIFICATE-----")?;
+        let payload: Vec<u8> = base64.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD.decode(payload).ok()?
+    };
+    (der.len() >= 16 && der[0] == 0x30).then_some(der)
 }
 
 pub type Fetcher = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
@@ -302,6 +378,37 @@ mod tests {
             &format!("http://crt.sectigo.com/{}", "a".repeat(300)),
         ] {
             assert!(aia_url_allowed(bad).is_none(), "{bad:.50}");
+        }
+    }
+
+    #[test]
+    fn only_allowed_redirects_are_followed_and_pem_is_decoded() {
+        use base64::Engine as _;
+        let p = pki("http://crt.sectigo.com/Test_CA.crt");
+        let der = &p.intermediate_der;
+        let pem = format!(
+            "HTTP/1.1 200 OK\r\n\r\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(der),
+        );
+        let mut visited = Vec::new();
+        let result = follow_aia("http://crt.sectigo.com/path/start", |url| {
+            visited.push(url.to_owned());
+            Some(if visited.len() == 1 {
+                b"HTTP/1.1 302 Found\r\nLocation: next.crt\r\n\r\n".to_vec()
+            } else {
+                pem.as_bytes().to_vec()
+            })
+        });
+        assert_eq!(result.as_ref(), Some(der));
+        assert_eq!(visited[1], "http://crt.sectigo.com/path/next.crt");
+        for target in ["//other.example/cert", "http://other.example/cert", "/path/start"] {
+            let mut calls = 0;
+            assert!(follow_aia("http://crt.sectigo.com/path/start", |_| {
+                calls += 1;
+                Some(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\n\r\n").into_bytes())
+            })
+            .is_none());
+            assert_eq!(calls, 1);
         }
     }
 

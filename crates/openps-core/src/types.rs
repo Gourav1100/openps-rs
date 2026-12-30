@@ -145,6 +145,7 @@ pub struct DiscoveredConsole {
     pub addr: String,
     /// The paired console this is, if any.
     pub registered_id: Option<String>,
+    pub system_version: Option<String>,
 }
 
 pub fn status_text(s: Status) -> &'static str {
@@ -303,8 +304,8 @@ impl StreamOptions {
                 (true, _) => 20,
             };
         }
-        if self.settings_version < 6 && matches!(self.bitrate, 2000 | 6000 | 10000) {
-            self.bitrate = 15000;
+        if self.settings_version < 6 && matches!(self.bitrate, 2_000 | 6_000 | 10_000) {
+            self.bitrate = 15_000;
         }
         self.settings_version = SETTINGS_VERSION;
         self
@@ -375,11 +376,8 @@ impl StreamOptions {
         if !matches!(self.fps, 30 | 60) {
             return Err(format!("unsupported frame rate {} (use 30 or 60)", self.fps));
         }
-        if !matches!(self.bitrate, -1 | 15000 | 30000 | 50000 | 100_000) {
-            return Err(format!(
-                "unsupported bitrate {} (use automatic, 15000, 30000, 50000 or 100000 kbps)",
-                self.bitrate
-            ));
+        if self.bitrate != -1 && !(2_000..=100_000).contains(&self.bitrate) {
+            return Err(format!("unsupported bitrate {} (use automatic or 2000 through 100000 kbps)", self.bitrate));
         }
         if !matches!(self.upscale.as_str(), "off" | "1.33x" | "1.5x" | "2x" | "1440p" | "2160p") {
             return Err(format!(
@@ -535,10 +533,10 @@ mod tests {
     }
 
     #[test]
-    fn retired_manual_bitrates_migrate_to_15_mbit() {
-        for bitrate in [2000, 6000, 10000] {
+    fn retired_manual_presets_migrate_to_15_mbit() {
+        for bitrate in [2_000, 6_000, 10_000] {
             let options = StreamOptions { bitrate, settings_version: 5, ..Default::default() }.migrated();
-            assert_eq!(options.bitrate, 15000, "{bitrate}");
+            assert_eq!(options.bitrate, 15_000, "{bitrate}");
             assert_eq!(options.settings_version, SETTINGS_VERSION);
             assert!(options.validate().is_ok());
         }
@@ -643,11 +641,7 @@ mod tests {
             StreamOptions { fps: 0, ..ok.clone() },
             StreamOptions { gpu_frames: 0, ..ok.clone() },
             StreamOptions { gpu_frames: 3, ..ok.clone() },
-            StreamOptions { bitrate: 2000, ..ok.clone() },
-            StreamOptions { bitrate: 6000, ..ok.clone() },
-            StreamOptions { bitrate: 10000, ..ok.clone() },
             StreamOptions { bitrate: 5, ..ok.clone() },
-            StreamOptions { bitrate: 20000, ..ok.clone() },
             StreamOptions { bitrate: 200_000, ..ok.clone() },
             StreamOptions { bitrate: i32::MAX, ..ok.clone() },
             StreamOptions { hevc: false, hdr: true, ..ok.clone() },
@@ -657,8 +651,8 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(StreamOptions { hevc: true, hdr: true, ..ok.clone() }.validate().is_ok());
-        for b in [30000, 50000, 100_000] {
-            assert!(StreamOptions { bitrate: b, ..ok.clone() }.validate().is_ok(), "{b}");
+        for bitrate in [2_000, 15_000, 30_000, 30_500, 50_000, 100_000] {
+            assert!(StreamOptions { bitrate, ..ok.clone() }.validate().is_ok(), "{bitrate}");
         }
         assert!(StreamOptions { volume: 0, ..ok.clone() }.validate().is_ok());
         assert!(StreamOptions { volume: 100, ..ok.clone() }.validate().is_ok());

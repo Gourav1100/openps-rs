@@ -53,7 +53,7 @@ fn is_transient(e: &io::Error) -> bool {
     }
     // (ENETUNREACH, EHOSTUNREACH, ENOBUFS) per platform
     #[cfg(target_os = "macos")]
-    const TRANSIENT: [i32; 3] = [51, 65, 55];
+    const TRANSIENT: [i32; 5] = [51, 65, 55, 50, 64];
     #[cfg(windows)]
     const TRANSIENT: [i32; 3] = [10051, 10065, 10055];
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -105,6 +105,8 @@ pub fn udp_link(remote: SocketAddr) -> io::Result<Link> {
     socket.bind(&local.into())?;
     socket.connect(&remote.into())?;
     let socket: UdpSocket = socket.into();
+    // Bound blocking sends so microphone mute and session teardown can finish during an outage.
+    socket.set_write_timeout(Some(Duration::from_millis(50)))?;
     let source = socket.try_clone()?;
     Ok(Link {
         sink: Box::new(UdpSink(socket, 0)),
@@ -146,6 +148,14 @@ pub fn mem_pair() -> (Link, Link) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_temporarily_down_network_or_host_can_recover() {
+        assert!(is_transient(&io::Error::from_raw_os_error(50)));
+        assert!(is_transient(&io::Error::from_raw_os_error(64)));
+        assert!(!is_transient(&io::Error::from_raw_os_error(13)));
+    }
 
     #[test]
     fn mem_pair_is_duplex_and_reports_a_closed_peer() {

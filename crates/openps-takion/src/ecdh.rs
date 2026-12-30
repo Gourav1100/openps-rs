@@ -123,6 +123,13 @@ pub fn ecdh_sig(handshake_key: &[u8; 16], pub_key: &[u8]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
+/// Whether the peer signature matches the format used by our outgoing signature.
+pub(crate) fn peer_signature_matches(handshake_key: &[u8; 16], pub_key: &[u8], signature: &[u8]) -> bool {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(handshake_key).expect("HMAC accepts any key length");
+    mac.update(pub_key);
+    mac.verify_slice(signature).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

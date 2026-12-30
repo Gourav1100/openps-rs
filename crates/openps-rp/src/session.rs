@@ -89,23 +89,26 @@ impl InitError {
     /// `80108b10` (another user connected) -> retry up to twice after 2 s.
     pub fn retry(&self, local_version: &str) -> Retry {
         let InitError::Rejected { reason, server_version, .. } = self else { return Retry::GiveUp };
-        match reason.to_ascii_lowercase().as_str() {
-            "80108b11" if server_is_lower(local_version, server_version) => match local_version {
+        if reason.eq_ignore_ascii_case("80108b10") {
+            return Retry::Again { max: 2 };
+        }
+        if reason.eq_ignore_ascii_case("80108b11") || server_is_lower(local_version, server_version) {
+            return match local_version {
                 "10.0" => Retry::Downgrade("9.0"),
                 "9.0" => Retry::Downgrade("8.0"),
                 _ => Retry::GiveUp,
-            },
-            "80108b10" => Retry::Again { max: 2 },
-            _ => Retry::GiveUp,
+            };
         }
+        Retry::GiveUp
     }
 }
 
 fn server_is_lower(local: &str, server: &str) -> bool {
-    match (local.parse::<f32>(), server.parse::<f32>()) {
-        (Ok(l), Ok(s)) => !server.is_empty() && s < l,
-        _ => false,
+    fn version(text: &str) -> Option<(u32, u32)> {
+        let (major, minor) = text.split_once('.')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
     }
+    matches!((version(local), version(server)), (Some(l), Some(s)) if s < l)
 }
 
 pub fn parse_init_response(resp: &Response) -> Result<[u8; 16], InitError> {
@@ -331,7 +334,7 @@ mod tests {
         assert_eq!(e.retry("10.0"), Retry::Downgrade("9.0"));
         assert_eq!(parse_init_response(&rej("80108b11", "8.0")).unwrap_err().retry("9.0"), Retry::Downgrade("8.0"));
         assert_eq!(parse_init_response(&rej("80108b11", "8.0")).unwrap_err().retry("1.0"), Retry::GiveUp); // PS5 never downgrades
-        assert_eq!(parse_init_response(&rej("80108b11", "11.0")).unwrap_err().retry("10.0"), Retry::GiveUp); // server not older
+        assert_eq!(parse_init_response(&rej("80108b11", "11.0")).unwrap_err().retry("10.0"), Retry::Downgrade("9.0")); // explicit update reason
         assert_eq!(parse_init_response(&rej("80108b10", "")).unwrap_err().retry("1.0"), Retry::Again { max: 2 });
         assert_eq!(parse_init_response(&rej("80108b09", "")).unwrap_err().retry("1.0"), Retry::GiveUp);
         assert_eq!(InitError::NonceMissing.retry("1.0"), Retry::GiveUp);

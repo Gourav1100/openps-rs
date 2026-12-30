@@ -7,3 +7,6 @@ pub mod media;
 pub mod opus;
 #[cfg(target_os = "macos")]
 pub mod player;
+
+#[cfg(target_os = "macos")]
+pub mod microphone;

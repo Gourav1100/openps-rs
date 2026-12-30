@@ -9,6 +9,8 @@
 //! Everything that builds or parses bytes is pure; the socket helpers take explicit ports and timings so tests
 //! can run against a fake console on loopback.
 
+mod interfaces;
+
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
 use std::io;
@@ -158,6 +160,7 @@ pub struct Console {
     pub host_name: String,
     pub status: Status,
     pub addr: IpAddr,
+    pub system_version: Option<String>,
 }
 
 const MAX_FIELD_CHARS: usize = 64;
@@ -177,6 +180,7 @@ pub fn console_from_response(resp: &Response, from: IpAddr) -> Option<Console> {
         host_name: resp.fields.get("host-name").map(|n| sanitize(n)).unwrap_or_default(),
         status: Status::from_code(resp.code),
         addr: from,
+        system_version: resp.fields.get("system-version").map(|v| sanitize(v)).filter(|v| !v.is_empty()),
     })
 }
 
@@ -207,7 +211,7 @@ pub struct ScanOptions {
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
-            targets: vec![IpAddr::V4(Ipv4Addr::BROADCAST)],
+            targets: interfaces::broadcast_targets(),
             devices: vec![DeviceType::Ps4, DeviceType::Ps5],
             listen: Duration::from_secs(2),
             sends: 3,

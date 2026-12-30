@@ -97,7 +97,11 @@ impl Context {
     /// Per-packet GMAC (first 4 bytes of a 16-byte-IV GCM tag, empty plaintext, AAD = packet with the
     /// GMAC field zeroed by the caller). Mirrors the forward/backward key derivation asymmetry literally.
     pub fn gmac(&mut self, key_pos: u32, packet: &[u8]) -> [u8; 4] {
-        let kp = key_pos as u64;
+        self.gmac_at(u64::from(key_pos), packet)
+    }
+
+    /// Generate a tag using the absolute position before truncating it for the wire.
+    pub fn gmac_at(&mut self, kp: u64, packet: &[u8]) -> [u8; 4] {
         let epoch = (if kp > 0 { kp - 1 } else { 0 }) / 45000;
         if epoch > self.gmac_epoch {
             self.gmac_key = derive(&self.seed, &self.iv, epoch);
@@ -108,6 +112,14 @@ impl Context {
             return Self::gmac_with(&key, &self.iv, kp, packet);
         }
         Self::gmac_with(&self.gmac_key, &self.iv, kp, packet)
+    }
+
+    /// Evaluate the seed-based extended-position candidate without changing receive state.
+    pub fn matches_gmac_candidate(&self, key_pos: u64, packet: &[u8], tag: [u8; 4]) -> bool {
+        use subtle::ConstantTimeEq as _;
+        let epoch = key_pos.saturating_sub(1) / 45_000;
+        let key = if epoch == 0 { self.seed } else { derive(&self.seed, &self.iv, epoch) };
+        bool::from(Self::gmac_with(&key, &self.iv, key_pos, packet).ct_eq(&tag))
     }
 
     fn gmac_with(gmac_key: &[u8; 16], iv: &[u8; 16], key_pos: u64, packet: &[u8]) -> [u8; 4] {
@@ -121,7 +133,7 @@ impl Context {
 }
 
 /// Tracks the 32-bit keyPos wrap counter for one inbound stream (video, audio or haptic each own one).
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct KeyPosTracker {
     wrap: u64,
     last: u64,

@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Takion key schedule, AES-CTR payload cipher, per-packet GMAC and RpCipher (AES-CFB + HMAC IV)"
 
 [dependencies]
+subtle = "2.6"
 aes = "0.8"
 aes-gcm = "0.10"
 cfb-mode = "0.8"

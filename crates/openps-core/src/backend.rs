@@ -8,7 +8,7 @@ use openps_rp::regist::{RegisterParams, Registered};
 use openps_rp::session::StreamingType;
 use openps_rp::tables::KeyTables;
 use openps_session::link::{udp_link, Link};
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -77,7 +77,34 @@ impl Backend for RealBackend {
     }
 
     fn register(&self, host: &str, params: &RegisterParams) -> Result<Registered, ClientError> {
-        client::register(self.tables()?, host, client::DEFAULT_PORT, params, &mut OsRng, &self.timeouts)
+        let tables = self.tables()?;
+        let answered = parse_ip(host)
+            .ok()
+            .and_then(|addr| {
+                openps_discovery::probe_registration(
+                    params.device,
+                    addr.ip(),
+                    2,
+                    Duration::from_millis(100),
+                    Duration::from_millis(350),
+                    client::DEFAULT_PORT,
+                )
+                .ok()
+                .flatten()
+                .filter(|reply| reply.ip() == addr.ip())
+            })
+            .is_some();
+        client::register(tables, host, client::DEFAULT_PORT, params, &mut OsRng, &self.timeouts).map_err(|error| {
+            match error {
+                ClientError::Io(e) if !answered && e.kind() == io::ErrorKind::ConnectionRefused => {
+                    ClientError::Io(io::Error::new(
+                        e.kind(),
+                        "the console is not accepting registration. Open Link Device on the console and try again",
+                    ))
+                }
+                other => other,
+            }
+        })
     }
 
     fn open_control(
@@ -89,17 +116,8 @@ impl Backend for RealBackend {
         streaming: StreamingType,
     ) -> Result<Box<dyn ControlLink>, ClientError> {
         let p = OpenParams { host, port: client::DEFAULT_PORT, device, version, registration: reg, streaming };
-        let mut s = client::open_session(self.tables()?, &p, &mut OsRng, &self.timeouts)?;
-        // fallback id (unix seconds plus random text) if the console never announces one, as the original does
-        let fallback = || {
-            let mut b = [0u8; 32];
-            OsRng.fill_bytes(&mut b);
-            let secs =
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            format!("{secs}{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
-        };
-        let id = s.wait_for_session_id(Duration::from_secs(3), fallback)?.to_string();
-        Ok(Box::new(RealControl::new(s, id)))
+        let s = client::open_session(self.tables()?, &p, &mut OsRng, &self.timeouts)?;
+        Ok(Box::new(RealControl::new(s, String::new())))
     }
 
     fn open_links(&self, host: &str) -> io::Result<(Link, Link)> {

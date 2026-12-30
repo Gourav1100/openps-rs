@@ -1509,7 +1509,24 @@ function drawSettings() {
   drawTuning();
   const hevcOk = S.info.hevc;
   buildSeg(document.querySelector('[data-setting="height"]'), [[360, "360p"], [540, "540p"], [720, "720p"], [1080, "1080p"]], s.height, (v) => save({ height: v }));
-  buildSeg(document.querySelector('[data-setting="bitrate"]'), [[-1, "Auto"], [15000, "15 Mbit/s"], [30000, "30 Mbit/s"], [50000, "50 Mbit/s"], [100000, "100 Mbit/s"]], s.bitrate, (v) => save({ bitrate: v }));
+  const presets = [[-1, "Auto"], [15000, "15 Mbit/s"], [30000, "30 Mbit/s"], [50000, "50 Mbit/s"], [100000, "100 Mbit/s"]];
+  const custom = !presets.some(([rate]) => rate === s.bitrate);
+  const customForm = $("custom-bitrate");
+  const customValue = $("custom-bitrate-value");
+  customForm.hidden = !custom;
+  customValue.value = custom ? s.bitrate / 1000 : s.bitrate > 0 ? s.bitrate / 1000 : 15;
+  buildSeg(document.querySelector('[data-setting="bitrate"]'), [...presets, ["custom", "Custom"]], custom ? "custom" : s.bitrate, (v) => {
+    if (v === "custom") {
+      customForm.hidden = false;
+      customValue.focus();
+    } else {
+      save({ bitrate: v });
+    }
+  });
+  customForm.onsubmit = (event) => {
+    event.preventDefault();
+    if (customValue.reportValidity()) save({ bitrate: Math.round(customValue.valueAsNumber * 1000) });
+  };
   $("bitrate-hint").textContent = s.bitrate === -1
     ? "Auto asks for as much as your connection can carry, up to 100 Mbit/s (the most the original app allows) on a fast wired or Wi-Fi network; a console behind a router gets a normal request. The console decides what it really sends."
     : s.bitrate > 15000
@@ -1908,6 +1925,37 @@ async function toggleMute() {
   if (e) toast(e, "error");
 }
 $("mute-btn").onclick = toggleMute;
+
+let microphoneOn = false, microphoneRequest = 0;
+function paintMicrophone() {
+  const button = $("microphone-btn");
+  const version = S.session.takion_version;
+  button.hidden = !S.info.microphone || S.session.state !== "connected"
+    || ![9, 12, 13, 14].includes(version);
+  button.setAttribute("aria-pressed", String(microphoneOn));
+  button.setAttribute("aria-label", microphoneOn ? "Mute microphone" : "Enable microphone");
+  $("microphone-text").textContent = microphoneOn ? "Mic on" : "Mic off";
+}
+function resetMicrophone() {
+  microphoneRequest++;
+  microphoneOn = false;
+  $("microphone-btn").disabled = false;
+  paintMicrophone();
+}
+$("microphone-btn").onclick = async () => {
+  const request = ++microphoneRequest;
+  $("microphone-btn").disabled = true;
+  const [err, enabled] = await call("set_microphone", { enabled: !microphoneOn });
+  if (request !== microphoneRequest) return;
+  $("microphone-btn").disabled = false;
+  microphoneOn = !err && enabled === true;
+  paintMicrophone();
+  if (err) toast(err, "error");
+};
+listen("openps://microphone-off", ({ payload }) => {
+  resetMicrophone();
+  if (typeof payload === "string" && payload) toast(payload, "info");
+});
 let audioTimer = 0;
 async function pollAudio() {
   const [, a] = await call("audio_status");
@@ -2642,6 +2690,20 @@ function debugModel() {
   add("App", [["on", "Version", `${info.version}${info.demo ? " (demo build)" : ""}`]]);
   return sec;
 }
+function redactNetworkIdentifiers(text) {
+  return text
+    .replace(/\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b|\b[0-9a-f]{12}\b/gi, "[console ID]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[IP address]")
+    .replace(/\[?[0-9a-f:]*:[0-9a-f:]*:[0-9a-f:]+(?:%[\w.-]+)?\]?/gi, (value) => {
+      const address = value.replace(/^\[|\]$/g, "").split("%")[0];
+      try {
+        new URL("http://[" + address + "]/");
+        return "[IP address]";
+      } catch {
+        return value;
+      }
+    });
+}
 function debugText() {
   return debugModel().map((s) => `${s.title}\n${s.rows.map(([state, k, v]) => `  [${state}] ${k}: ${v}`).join("\n")}`).join("\n\n");
 }
@@ -2674,15 +2736,41 @@ $("dbg-fold").onclick = () => {
   paintDebugBar();
 };
 $("dbg-copy").onclick = async () => {
-  try { await navigator.clipboard.writeText(debugText()); toast("Debug readout copied", "info", 1800); } catch { toast("Could not copy the debug readout", "error"); }
+  try { await navigator.clipboard.writeText(redactNetworkIdentifiers(debugText())); toast("Debug readout copied", "info", 1800); } catch { toast("Could not copy the debug readout", "error"); }
 };
 
 function onStats(s) {
   S.stream = s;
   const box = $("hud-stats");
   box.replaceChildren(el("span", { textContent: `${(s.kbps / 1000).toFixed(1)} Mbit/s` }));
+  if (Number.isFinite(s.packet_loss_percent)) {
+    box.append(el("span", { textContent: `Loss ${s.packet_loss_percent.toFixed(1)}%` }));
+    if (s.poor_network) box.append(el("span", { className: "warn", textContent: "Poor network" }));
+  }
   if (s.video_frames_dropped > 0) box.append(el("span", { className: "warn", textContent: `${s.video_frames_dropped} dropped` }));
 }
+
+const consolePinDialog = $("console-pin-dialog");
+function showConsolePin(rejected) {
+  if (!SESSION_BUSY.includes(S.session.state)) return;
+  $("console-pin").value = "";
+  $("console-pin-error").textContent = rejected ? "The console rejected that passcode. Try again." : "";
+  if (!consolePinDialog.open) consolePinDialog.showModal();
+  $("console-pin").focus();
+}
+function closeConsolePin() {
+  $("console-pin").value = "";
+  if (consolePinDialog.open) consolePinDialog.close();
+}
+$("console-pin-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const pin = $("console-pin").value;
+  closeConsolePin();
+  const [err] = await call("submit_console_pin", { pin });
+  if (err) toast(err, "error");
+};
+$("console-pin-cancel").onclick = () => { closeConsolePin(); call("disconnect"); };
+consolePinDialog.oncancel = (e) => { e.preventDefault(); $("console-pin-cancel").click(); };
 
 function onSessionEvent(e) {
   const prev = S.session.state;
@@ -2692,6 +2780,13 @@ function onSessionEvent(e) {
   if (SESSION_BUSY.includes(e.state)) S.flow = null; // the session itself drives the connect screen from here
   if (e.state === "connected") S.wakeRetry = null;
   S.session = e;
+  if (e.state === "connected") paintMicrophone();
+  else resetMicrophone();
+  if (e.state === "connecting") $("hud-stats").replaceChildren();
+  if (["idle", "closed", "failed"].includes(e.state)) {
+    closeConsolePin();
+    $("blocked-content").hidden = true;
+  }
   if (e.state === "connected" && prev !== "connected" && S.pendingGame) setTimeout(launchPending, 1500); // let the first picture and the input engine come up
   const detail = e.reason ? `: ${e.reason}` : e.attempt ? ` (attempt ${e.attempt})` : "";
   log(`session ${e.state}${detail}`, e.state === "failed" ? "error" : "info");
@@ -2717,7 +2812,7 @@ function onSessionEvent(e) {
     if (document.fullscreenElement || S.fullscreen) setFullscreen(false);
   } else if (e.state === "closed" && SESSION_BUSY.includes(prev)) {
     // also when a connection attempt is cancelled: the console may still be holding that half-open session
-    if (prev === "connected") toast(e.reason ? `Session ended: ${e.reason}` : "Session ended", e.reason ? "error" : "info");
+    if (prev === "connected") toast(e.reason ? `Session ended: ${e.reason}` : "Session ended", e.reason && !/^server shutting down$/i.test(e.reason.trim()) ? "error" : "info");
     S.pendingGame = null;
     startCooldown(S.activeId);
     if (S.fullscreen) setFullscreen(false);
@@ -2745,7 +2840,14 @@ listen("openps://event", ({ payload: e }) => {
     case "stats": onStats(e); break;
     case "input": onInputEvent(e); break;
     case "control":
-      if (e.kind === "data_damaged") showNotice(e.kind, e.detail);
+      if (e.kind === "pin_required" || e.kind === "passcode_request") showConsolePin(false);
+      else if (e.kind === "pin_result" && e.detail === "1") showConsolePin(true);
+      else if (e.kind === "display_status" || e.kind === "streamable") {
+        if (e.detail === "true" || e.detail === "false") {
+          $("blocked-content").hidden = e.detail === "true";
+        }
+      }
+      else if (e.kind === "data_damaged") showNotice(e.kind, e.detail);
       else if (e.kind === "input_error") toast(`Keyboard and mouse control did not start: ${e.detail}`, "error");
       else if (e.kind === "input_config_error") {
         toast(e.detail, "error");
@@ -2826,13 +2928,14 @@ window.addEventListener("unhandledrejection", (ev) => toast(`Unexpected error: $
 $("log-clear").onclick = () => { LOG.length = 0; renderLog(); };
 $("log-copy").onclick = async () => {
   const text = LOG.map((e) => `${e.t.toISOString()} ${e.msg}`).join("\n");
-  try { await navigator.clipboard.writeText(text); toast("Copied", "ok", 1500); } catch { toast("Could not copy; select the text instead.", "error"); }
+  try { await navigator.clipboard.writeText(redactNetworkIdentifiers(text)); toast("Copied", "ok", 1500); } catch { toast("Could not copy the redacted log.", "error"); }
 };
 
 // ---- start ----------------------------------------------------------------------------------------------------------
 (async function main() {
   const [, info] = await call("app_info");
   if (info) S.info = info;
+  paintMicrophone();
   $("demo-badge").hidden = !S.info.demo;
   // what this platform cannot do is not shown at all (keyboard, mouse and controllers are macOS-only for now)
   for (const id of ["controls-section", "map-btn", "ps-btn"]) $(id).hidden = S.info.local_input === false;
