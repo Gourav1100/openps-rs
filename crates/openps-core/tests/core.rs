@@ -866,6 +866,25 @@ fn no_retry_when_auto_asked_for_nothing_special_or_the_bitrate_was_chosen() {
     assert!(matches!(r.core.session_state(), SessionState::Failed { .. }));
 }
 
+#[test]
+fn a_slow_auto_probe_finishes_before_the_control_channel_opens() {
+    let r = rig();
+    let rec = paired(&r);
+    let fake = r.fake.clone();
+    let opened_early = Arc::new(AtomicBool::new(false));
+    let early = opened_early.clone();
+    r.core.set_auto_bitrate_probe(move |_| {
+        std::thread::sleep(Duration::from_millis(600));
+        early.store(fake.control_calls.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
+        Some(50_000)
+    });
+    *r.fake.control_error.lock().unwrap() = Some(ClientError::Http("down".into()));
+    r.core.connect(&rec.id, StreamOptions { bitrate: -1, ..Default::default() }).unwrap();
+    assert!(r.core.wait_idle(Duration::from_secs(5)));
+    assert!(!opened_early.load(Ordering::Relaxed), "the request would have gone out without the measurement");
+    assert_eq!(r.fake.control_calls.load(Ordering::Relaxed), 1);
+}
+
 // ---- registering over the internet (spec 09) -----------------------------------------------------------------------------------------
 struct FakeRegistrar {
     seen: Mutex<Vec<(String, u64, String)>>,

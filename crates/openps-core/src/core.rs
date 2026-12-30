@@ -642,18 +642,14 @@ impl Core {
         stop_control: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
     ) {
-        let mut probe = None;
-        if opts.bitrate == -1 {
+        // Measured before the control channel opens: a Wi-Fi link can take seconds to read, and an open channel
+        // would go unserviced meanwhile. The probe returns early once `cancel` is set.
+        let auto = if opts.bitrate == -1 {
             let measure = self.inner.auto_probe.lock_ok().clone();
-            let host = host.clone();
-            let cancel = cancel.clone();
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(measure(&host, &cancel));
-            });
-            probe = Some(rx);
-        }
-        let mut auto = None;
+            measure(&host, &cancel)
+        } else {
+            None
+        };
         let mut terminal = self.drive_once(
             rec.clone(),
             secrets.clone(),
@@ -662,8 +658,7 @@ impl Core {
             ctl_rx,
             &stop_control,
             &cancel,
-            &mut auto,
-            probe,
+            auto,
         );
         let decoder_failed = matches!(&terminal, SessionState::Failed { reason } if reason == picture::DECODER_REASON);
         if decoder_failed && (opts.hevc || opts.hdr) {
@@ -690,7 +685,7 @@ impl Core {
         opts: StreamOptions,
         stop_control: &Arc<AtomicBool>,
         cancel: &Arc<AtomicBool>,
-        mut auto_kbps: Option<i32>,
+        auto_kbps: Option<i32>,
     ) -> SessionState {
         let end = Instant::now() + Duration::from_secs_f64(self.inner.settle_s.clamp(0.0, 60.0));
         while Instant::now() < end && !cancel.load(Ordering::Relaxed) {
@@ -706,7 +701,7 @@ impl Core {
         }
         stop_control.store(false, Ordering::Relaxed);
         self.set_state(SessionState::Connecting);
-        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, &mut auto_kbps, None)
+        self.drive_once(rec, secrets, host, opts, rx, stop_control, cancel, auto_kbps)
     }
 
     /// One attempt: sets up, runs and tears down a session, reporting every step. Returns how it ended.
@@ -720,8 +715,7 @@ impl Core {
         ctl_rx: std::sync::mpsc::Receiver<ControlCommand>,
         stop_control: &Arc<AtomicBool>,
         cancel: &Arc<AtomicBool>,
-        auto_kbps: &mut Option<i32>,
-        probe: Option<std::sync::mpsc::Receiver<Option<i32>>>,
+        auto_kbps: Option<i32>,
     ) -> SessionState {
         let device: DeviceType = rec.device.into();
         let reg = Registered {
@@ -743,12 +737,7 @@ impl Core {
         }
         let mut control = match opened {
             Ok(c) => c,
-            Err(e) => {
-                if let Some(rx) = probe {
-                    *auto_kbps = rx.recv_timeout(Duration::from_millis(100)).ok().flatten();
-                }
-                return SessionState::Failed { reason: CoreError::from(e).to_string() };
-            }
+            Err(e) => return SessionState::Failed { reason: CoreError::from(e).to_string() },
         };
         if control.info().prohibited {
             return SessionState::Failed { reason: "the console currently does not allow streaming".into() };
@@ -758,9 +747,6 @@ impl Core {
             Ok(None) => return SessionState::Closed { reason: None },
             Err(e) => return SessionState::Failed { reason: e.to_string() },
         };
-        if let Some(rx) = probe {
-            *auto_kbps = rx.recv_timeout(Duration::from_millis(150)).ok().flatten();
-        }
         if cancel.load(Ordering::Relaxed) {
             return SessionState::Closed { reason: None };
         }
@@ -775,7 +761,6 @@ impl Core {
         };
 
         let ps5 = rec.device == Device::Ps5;
-        let auto_kbps = *auto_kbps;
         let (o, sid) = (opts.clone().migrated(), session_id); // always 60 fps
         let mut params = ConnectParams::new(
             move |info: &NetworkInfo| HandshakeConfig {
